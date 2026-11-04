@@ -42,9 +42,9 @@ python agent_tts_client.py --mode instruct2 --content_text "需要朗读的文�
 - 所有脚本需在此环境下运行
 
 ## 文件路径
-- TTS 客户端脚本：`/home/kling/Github/OpenClawPi/skills/voice_skill/CosyVoice/agent_tts_client.py`
-- TTS 守护进程脚本：`/home/kling/Github/OpenClawPi/skills/voice_skill/CosyVoice/tts_daemon.py`
-- 默认参考音频：`/home/kling/Github/OpenClawPi/skills/voice_skill/CosyVoice/asset/zero_shot_prompt.wav`
+- TTS 客户端脚本：`/home/dell/Github/OpenClawPi/skills/voice_skill/CosyVoice/agent_tts_client.py`
+- TTS 守护进程脚本：`/home/dell/Github/OpenClawPi/skills/voice_skill/CosyVoice/tts_daemon.py`
+- 默认参考音频：`/home/dell/Github/OpenClawPi/skills/voice_skill/CosyVoice/asset/zero_shot_prompt.wav`
 
 ## 故障排查
 - **连接失败错误**：请先在 `cosyvoice` 环境中启动 TTS 守护进程，确保守护进程常驻后台

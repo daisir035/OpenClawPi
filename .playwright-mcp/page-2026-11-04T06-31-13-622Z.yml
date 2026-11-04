@@ -1,0 +1,109 @@
+- generic [active] [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]:
+      - generic [aria-hidden] [ref=e4]: ⌁
+      - generic [ref=e5]:
+        - heading "PiPER 控制台" [level=1] [ref=e6]
+        - paragraph [ref=e7]: smalldog 硬件端 / 本机 SAM3
+    - generic [ref=e8]:
+      - generic [ref=e10]: 已连接 smalldog
+      - time [ref=e110]: 22:31:13
+  - generic "设备状态" [ref=e11]:
+    - generic [ref=e12]:
+      - generic [ref=e13]: 相机
+      - strong [ref=e14]: D435I / USB 3.2
+    - generic [ref=e15]:
+      - generic [ref=e16]: 机械臂
+      - strong [ref=e17]: can1 未接入
+    - generic [ref=e18]:
+      - generic [ref=e19]: 识别链路
+      - strong [ref=e20]: 待检查
+    - generic [ref=e111]: 上次检测 22:30:49
+  - main [ref=e21]:
+    - complementary "任务下发" [ref=e22]:
+      - generic [ref=e23]:
+        - heading "下发任务" [level=2] [ref=e24]
+        - generic [ref=e25]: 任务占用
+      - generic [ref=e26]: 本次目标
+      - textbox "本次目标" [ref=e27]: red cube
+      - paragraph [ref=e28]: 输入清晰的英文名称，例如 red cube。
+      - button "拍摄并识别" [disabled] [ref=e29]:
+        - generic [aria-hidden] [ref=e31]: ◉
+      - paragraph [ref=e32]: 只读相机，不操作机械臂。
+      - generic [ref=e33]:
+        - button "检查识别链路" [disabled] [ref=e34]
+        - button "刷新设备状态" [disabled] [ref=e35]
+      - heading "流程预览" [level=3] [ref=e37]
+      - generic [ref=e38]:
+        - button "预览抓取" [disabled] [ref=e39]
+        - button "预览放置" [disabled] [ref=e40]
+      - paragraph [ref=e41]: 查看阶段安排，不连接硬件执行。
+      - heading "实际执行" [level=3] [ref=e43]
+      - generic [ref=e44] [cursor=pointer]:
+        - checkbox "已检查现场与支撑，允许机械臂动作" [ref=e45]
+        - generic [ref=e46]: 已检查现场与支撑，允许机械臂动作
+      - generic [ref=e47] [cursor=pointer]:
+        - checkbox "空爪放置演练" [ref=e48]
+        - generic [ref=e49]: 空爪放置演练
+      - generic [ref=e50]:
+        - button "执行抓取" [disabled] [ref=e51]
+        - button "执行放置" [disabled] [ref=e52]
+      - paragraph [ref=e53]: 机械臂未就绪：机械臂 CAN 接口未就绪
+      - generic [ref=e54]: 运动中需要停止时，使用现场实体急停。取消放置仅在等待确认时可用。
+    - region "识别观测" [ref=e55]:
+      - generic [ref=e56]:
+        - generic [ref=e57]:
+          - heading "拍摄并识别" [level=2] [ref=e117]
+          - paragraph [ref=e59]: 目标：red cube 22:31:12 开始
+        - generic [ref=e60]: 运行中
+      - generic [ref=e61]:
+        - generic [ref=e62]:
+          - strong [ref=e66]: 等待本次相机快照
+          - generic [ref=e67]: 新任务的 RGB、掩码和深度会在这里显示。
+        - generic:
+          - generic: RGB · 分割尚未返回
+          - generic: 本次任务快照 / 22:31:12
+      - generic [ref=e68]:
+        - group "观测类型" [ref=e69]:
+          - button "分割叠加" [ref=e70] [cursor=pointer]
+          - button "RGB" [ref=e71] [cursor=pointer]
+          - button "掩码" [ref=e72] [cursor=pointer]
+          - button "深度" [ref=e73] [cursor=pointer]
+        - generic [ref=e74]: 当前任务尚无对应图像
+      - generic [ref=e75]:
+        - generic [ref=e76]:
+          - generic [ref=e77]: 置信度
+          - strong [ref=e78]: —
+        - generic [ref=e79]:
+          - generic [ref=e80]: 掩码像素
+          - strong [ref=e81]: —
+        - generic [ref=e82]:
+          - generic [ref=e83]: 识别总耗时
+          - strong [ref=e84]: —
+        - generic [ref=e85]:
+          - generic [ref=e86]: 当前阶段
+          - strong [ref=e87]: 运行中
+      - generic [ref=e88]:
+        - heading "最近任务" [level=3] [ref=e89]
+        - generic [ref=e90]: 保留日志与观测文件
+      - generic [ref=e91]:
+        - generic [ref=e118]:
+          - time [ref=e119]: 22:31:12
+          - generic [ref=e120]: 拍摄并识别 / red cube
+          - generic [ref=e121]: 运行中
+        - generic [ref=e122]:
+          - time [ref=e123]: 22:30:47
+          - generic [ref=e124]: 设备状态
+          - generic [ref=e125]: 任务结束
+    - complementary "任务日志" [ref=e96]:
+      - generic [ref=e97]:
+        - heading "任务日志" [level=2] [ref=e98]
+        - button "复制日志" [ref=e99] [cursor=pointer]
+      - generic [ref=e100]:
+        - generic [ref=e101]: 拍摄并识别
+        - generic [ref=e102]: 1 条
+      - log [ref=e103]:
+        - generic [ref=e126]:
+          - time [ref=e127]: 22:31:12
+          - text: 任务已发送到 smalldog
+      - generic [ref=e108]: 页面关闭不会自动取消板端任务

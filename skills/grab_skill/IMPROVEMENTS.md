@@ -1,123 +1,48 @@
-# SAM3 Grab Skill 健壮性改进文档
+# 抓取链路审查与离线验证（2026-11-01）
 
-## 改进概述
-本次修复解决了脚本在异常退出时产生僵尸进程的问题。
+## 审查范围
 
-## 具体改进项
+入口 `SKILL.md` → 可选视觉语言识别（独立进程，释放相机后继续）→
+`sam3/realsense-sam.py` → RealSense ROS2/直连 → SAM 子进程 →
+点云/PCA → 光学系到基座系 → TCP 到法兰 → 机械臂/夹爪 → 回零与清理。
+当前安装的 pyAgxArm 源码确认：`move_p` 接收法兰位姿；普通模式接口是
+`set_follower_mode`，异常停止接口是 `electronic_emergency_stop`。
 
-### 1. ✅ 强制终止SAM进程（高优先级）
-**位置**: `finally` 块
-**改进内容**:
-- 将 `join(timeout=5.0)` 延长到 `join(timeout=15.0)`
-- 增加 `terminate()` 强制终止逻辑
-- 增加 `kill()` 最终强制结束逻辑
-- 增加清理状态反馈信息
+## 已修复
 
-```python
-# 延长timeout并增加强制终止
-sam_proc.join(timeout=15.0)
-if sam_proc.is_alive():
-    print("[Cleanup] SAM进程未在15秒内退出，强制终止...")
-    sam_proc.terminate()
-    sam_proc.join(timeout=3.0)
-    if sam_proc.is_alive():
-        print("[Cleanup] SAM进程仍未退出，使用kill强制结束...")
-        sam_proc.kill()
-        sam_proc.join(timeout=2.0)
+- 直连深度没有进入抓取计算、深度尺度固定为毫米：推理包携带米制深度；ROS 支持 16UC1 和 32FC1。
+- 异步掩码与另一帧深度/位姿混用：RGB、深度、内参、变换、时间和帧 ID 随推理结果返回。
+- ROS 图像缺少配对与时效检查：检查时间戳差及接收时间，使用 sensor-data QoS。
+- 复现观察位姿后可误用移动前识别；重试会重复计算同一结果：增加采集时间边界并按采集帧 ID 计数。
+- 陈旧抓取位姿可在新结果到来后被当成有效：抓取目标绑定原始快照，15 秒时效检查及执行前机械臂位姿检查。
+- 缺失硬件/观察位姿、夹爪异常可静默继续；run 捕获异常后返回成功：改为失败传播，自动入口验证前置条件。
+- SAM 崩溃和无相机帧可能永久等待：检查子进程状态和 120 秒无进展超时。
+- 无目标回零后正常退出：改为非零失败退出。
+- 自动模式要求 OpenCV 显示：自动运行不创建窗口。
+- `set_slave_mode` 与已安装 SDK 不符：使用 `set_follower_mode`。
+- 非单位四元数生成非正交旋转矩阵：归一化并拒绝非法四元数。
+- 少量/共面点导致 OBB 异常：检查点数、使用 robust OBB、捕获退化异常；滤除非有限、无效及裁剪范围外深度。
+- 位姿保存失败被吞掉、文件可能部分写入：验证并原子替换，传播写入错误。
+- 清理通过 pkill、ROS daemon stop 和删除全局共享内存影响外部进程：仅清理本次相机进程组。
+- 相机 stderr 管道无人消费可能阻塞：继承 stderr。
+- 发出 SAM 退出哨兵后又清空输入队列：保留哨兵，限时等待/终止，再关闭队列。
+- 初始化异常不在清理范围，直连模式未统一处理退出信号：统一资源生命周期与信号处理。
+- 退出自动失能夹爪/机械臂：改为异常时请求阻尼急停，保留夹持状态并断开 CAN。
+
+## 验证边界与尚缺能力
+
+回归测试使用真实数学/点云代码、合成图像深度和模拟机械臂调用，覆盖状态机顺序、
+动作失败中止、快照时效、不同帧重试及清理所有权。未启动真实相机、模型或机械臂。
+
+以下不能由离线测试认定通过：现有手眼标定精度、SDK 反馈的新鲜程度、夹爪实际开合和保持力、
+PCA 轴与实际夹爪坐标约定、单视角部分点云对物体宽度的估计，以及路径碰撞安全。
+当前规划是单目标位姿启发式，没有机器人几何模型/场景碰撞规划、预抓取和撤离轨迹，
+也没有夹取后物体保持检测。输出只声明“动作流程完成”。这些能力需要现场参数和实物验收，
+不能通过添加固定偏移或扩大容差代替。
+
+## 复测
+
+```bash
+conda run -n fastsam python -m unittest discover -s skills/grab_skill/tests -v
+python -m py_compile skills/grab_skill/sam3/realsense-sam.py
 ```
-
-### 2. ✅ 清空所有Queue（高优先级）
-**位置**: `finally` 块
-**改进内容**:
-- 新增清空所有三个Queue的逻辑（input_q, output_q, prompt_q）
-- 防止resource_tracker进程无限等待
-
-```python
-# 清空所有Queue，防止resource_tracker等待
-for q in [sam_input_q, sam_output_q, prompt_q]:
-    try:
-        while True:
-            q.get_nowait()
-    except queue.Empty:
-        pass
-```
-
-### 3. ✅ 信号处理保护（中优先级）
-**位置**: `finally` 块开始处
-**改进内容**:
-- 恢复默认信号处理程序
-- 防止用户在清理过程中重复按Ctrl+C中断清理流程
-
-```python
-# 恢复默认信号处理，防止重复Ctrl+C中断清理
-import signal
-signal.signal(signal.SIGINT, signal.default_int_handler)
-signal.signal(signal.SIGTERM, signal.default_int_handler)
-```
-
-### 4. ✅ 延长join timeout和重试机制（中优先级）
-**改进内容**:
-- 第一次等待：15秒（原来5秒）
-- 第二次等待（terminate后）：3秒
-- 第三次等待（kill后）：2秒
-- 总等待时间：最多20秒，分阶段处理
-
-### 5. ✅ SAM Worker快速响应退出（额外优化）
-**位置**: `sam_worker` 函数
-**改进内容**:
-- 将 `input_q.get()` 改为 `input_q.get(timeout=1.0)`
-- 每秒检查一次退出信号，避免永久阻塞
-- 提高对退出信号的响应速度
-
-```python
-# 使用timeout定期检查退出信号，提高响应速度
-try:
-    frame_rgb = input_q.get(timeout=1.0)
-except queue.Empty:
-    # 超时后继续循环，检查是否应该退出
-    continue
-```
-
-### 6. ✅ atexit紧急清理（额外保护）
-**位置**: 进程创建后
-**改进内容**:
-- 注册atexit处理函数
-- 在程序异常退出时自动清理SAM进程
-- 正常退出时在finally块中取消注册
-
-```python
-def _emergency_cleanup():
-    if sam_proc.is_alive():
-        print("[atexit] 紧急清理SAM进程...")
-        sam_proc.terminate()
-        sam_proc.join(timeout=2.0)
-        if sam_proc.is_alive():
-            sam_proc.kill()
-            sam_proc.join(timeout=1.0)
-
-atexit.register(_emergency_cleanup)
-```
-
-## 修改统计
-- **修改文件**: 1个
-- **添加代码行数**: 约60行
-- **修改函数**: 3个（main的finally块、sam_worker、新增_emergency_cleanup）
-- **添加导入**: atexit
-
-## 测试建议
-1. **正常流程测试**: 运行一次完整抓取流程，观察是否正常退出
-2. **中断测试**: 在不同阶段按Ctrl+C中断，检查是否有僵尸进程残留
-3. **压力测试**: 连续运行10次抓取，检查系统资源占用情况
-4. **检查命令**: 
-   ```bash
-   ps aux | grep multiprocessing | grep -v grep
-   ```
-   应该返回空结果。
-
-## 注意事项
-- 即使修复后，极端情况下（如GPU驱动卡死）仍可能需要手动清理
-- 建议使用 `htop` 或 `nvidia-smi` 监控系统资源
-- 如果发现SAM进程残留，可使用 `kill -9 PID` 强制结束
-
-## 修复日期
-2026-04-09

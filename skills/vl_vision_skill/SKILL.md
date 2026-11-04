@@ -23,18 +23,18 @@ description: 当用户询问看到什么、能看到什么、需要观察周围�
 ## 调用方式
 ### 标准调用格式
 ```bash
-conda activate nerosdk && python /home/kling/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py "自定义提示词"
+conda activate nerosdk && python /home/dell/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py "自定义提示词"
 ```
 
 ### 快速调用示例
 1. 使用默认提示词（"图像中有什么"）：
 ```bash
-conda run -n nerosdk python /home/kling/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py
+conda run -n nerosdk python /home/dell/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py
 ```
 
 2. 自定义提示词（详细描述周围环境）：
 ```bash
-conda run -n nerosdk python /home/kling/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py "请详细描述我周围的环境，包括物体位置和场景氛围"
+conda run -n nerosdk python /home/dell/Github/OpenClawPi/skills/vl_vision_skill/scripts/nanobot_vision.py "请详细描述我周围的环境，包括物体位置和场景氛围"
 ```
 
 ## 输出处理规则

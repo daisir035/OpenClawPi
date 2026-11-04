@@ -1,0 +1,162 @@
+- generic [ref=f1e1]:
+  - banner [ref=f1e2]:
+    - generic [ref=f1e3]:
+      - generic [aria-hidden] [ref=f1e4]: ⌁
+      - generic [ref=f1e5]:
+        - heading "PiPER 控制台" [level=1] [ref=f1e6]
+        - paragraph [ref=f1e7]: smalldog 硬件端 / 本机 SAM3
+    - generic [ref=f1e8]:
+      - generic [ref=f1e10]: 已连接 smalldog
+      - time [ref=f1e124]: 22:40:51
+  - generic "设备状态" [ref=f1e11]:
+    - generic [ref=f1e12]:
+      - generic [ref=f1e13]: 相机
+      - strong [ref=f1e14]: D435I / USB 3.2
+    - generic [ref=f1e15]:
+      - generic [ref=f1e16]: 机械臂
+      - strong [ref=f1e17]: can1 未接入
+    - generic [ref=f1e18]:
+      - generic [ref=f1e19]: 识别链路
+      - strong [ref=f1e20]: 识别返回正常
+    - generic [ref=f1e21]: 上次检测 22:39:12 · 请刷新
+  - main [ref=f1e23]:
+    - complementary "任务下发" [ref=f1e24]:
+      - generic [ref=f1e25]:
+        - heading "下发任务" [level=2] [ref=f1e26]
+        - generic [ref=f1e27]: 空闲
+      - generic [ref=f1e28]: 本次目标
+      - textbox "本次目标" [ref=f1e29]: red cube
+      - paragraph [ref=f1e30]: 输入清晰的英文名称，例如 red cube。
+      - button "拍摄并识别" [ref=f1e31] [cursor=pointer]:
+        - generic [aria-hidden] [ref=f1e33]: ◉
+      - paragraph [ref=f1e34]: 只读相机，不操作机械臂。
+      - generic [ref=f1e35]:
+        - button "检查识别链路" [ref=f1e36] [cursor=pointer]
+        - button "刷新设备状态" [ref=f1e37] [cursor=pointer]
+      - heading "流程预览" [level=3] [ref=f1e39]
+      - generic [ref=f1e40]:
+        - button "预览抓取" [ref=f1e41] [cursor=pointer]
+        - button "预览放置" [ref=f1e42] [cursor=pointer]
+      - paragraph [ref=f1e43]: 查看阶段安排，不连接硬件执行。
+      - heading "实际执行" [level=3] [ref=f1e45]
+      - generic [ref=f1e46] [cursor=pointer]:
+        - checkbox "已检查现场与支撑，允许机械臂动作" [ref=f1e47]
+        - generic [ref=f1e48]: 已检查现场与支撑，允许机械臂动作
+      - generic [ref=f1e49] [cursor=pointer]:
+        - checkbox "空爪放置演练" [ref=f1e50]
+        - generic [ref=f1e51]: 空爪放置演练
+      - generic [ref=f1e52]:
+        - button "执行抓取" [disabled] [ref=f1e53]
+        - button "执行放置" [disabled] [ref=f1e54]
+      - paragraph [ref=f1e55]: 机械臂未就绪：机械臂 CAN 接口未就绪
+      - generic [ref=f1e56]: 运动中需要停止时，使用现场实体急停。取消放置仅在等待确认时可用。
+    - region "识别观测" [ref=f1e57]:
+      - generic [ref=f1e58]:
+        - generic [ref=f1e59]:
+          - heading "拍摄并识别" [level=2] [ref=f1e411]
+          - paragraph [ref=f1e61]: 目标：red cube 22:39:25 开始
+        - generic [ref=f1e62]: 任务结束
+      - generic [ref=f1e63]:
+        - img "当前任务识别观测" [ref=f1e438]
+        - generic:
+          - generic: 深度 · 近蓝远红 / 黑色无效
+          - generic: 本次任务快照 / 22:39:25
+      - generic [ref=f1e70]:
+        - group "观测类型" [ref=f1e71]:
+          - button "分割叠加" [ref=f1e72] [cursor=pointer]
+          - button "RGB" [ref=f1e73] [cursor=pointer]
+          - button "掩码" [ref=f1e74] [cursor=pointer]
+          - button "深度" [active] [ref=f1e75] [cursor=pointer]
+        - generic [ref=f1e76]: 与当前任务对应
+      - generic [ref=f1e77]:
+        - generic [ref=f1e78]:
+          - generic [ref=f1e79]: 置信度
+          - strong [ref=f1e80]: 94.0%
+        - generic [ref=f1e81]:
+          - generic [ref=f1e82]: 掩码像素
+          - strong [ref=f1e83]: 3,504
+        - generic [ref=f1e84]:
+          - generic [ref=f1e85]: 识别总耗时
+          - strong [ref=f1e86]: 0.405 s
+        - generic [ref=f1e87]:
+          - generic [ref=f1e88]: 当前阶段
+          - strong [ref=f1e89]: SAM3 分割
+      - generic [ref=f1e90]:
+        - heading "最近任务" [level=3] [ref=f1e91]
+        - generic [ref=f1e92]: 保留日志与观测文件
+      - generic [ref=f1e93]:
+        - generic [ref=f1e491]:
+          - time [ref=f1e492]: 22:39:25
+          - generic [ref=f1e493]: 拍摄并识别 / red cube
+          - generic [ref=f1e494]: 任务结束
+        - generic [ref=f1e495]:
+          - time [ref=f1e496]: 22:39:10
+          - generic [ref=f1e497]: 设备状态 / red cube
+          - generic [ref=f1e498]: 任务结束
+        - generic [ref=f1e499]:
+          - time [ref=f1e500]: 22:38:41
+          - generic [ref=f1e501]: 放置流程预览 / red cube
+          - generic [ref=f1e502]: 任务结束
+        - generic [ref=f1e503]:
+          - time [ref=f1e504]: 22:37:50
+          - generic [ref=f1e505]: 抓取流程预览 / red cube
+          - generic [ref=f1e506]: 任务结束
+        - generic [ref=f1e507]:
+          - time [ref=f1e508]: 22:37:24
+          - generic [ref=f1e509]: 识别链路检查 / red cube
+          - generic [ref=f1e510]: 任务结束
+        - generic [ref=f1e511]:
+          - time [ref=f1e512]: 22:37:01
+          - generic [ref=f1e513]: 设备状态
+          - generic [ref=f1e514]: 任务结束
+    - complementary "任务日志" [ref=f1e110]:
+      - generic [ref=f1e111]:
+        - heading "任务日志" [level=2] [ref=f1e112]
+        - button "复制日志" [ref=f1e113] [cursor=pointer]
+      - generic [ref=f1e114]:
+        - generic [ref=f1e115]: 拍摄并识别
+        - generic [ref=f1e116]: 14 条
+      - log [ref=f1e117]:
+        - generic [ref=f1e463]:
+          - time [ref=f1e464]: 22:39:25
+          - text: 任务已发送到 smalldog
+        - generic [ref=f1e465]:
+          - time [ref=f1e466]: 22:39:34
+          - text: "RGB-D ready: delta=0.018ms, domain=timestamp_domain.global_time, rejected=31"
+        - generic [ref=f1e467]:
+          - time [ref=f1e468]: 22:39:35
+          - text: "{"
+        - generic [ref=f1e469]:
+          - time [ref=f1e470]: 22:39:35
+          - text: "\"score\": 0.9395626187324524,"
+        - generic [ref=f1e471]:
+          - time [ref=f1e472]: 22:39:35
+          - text: "\"mask_pixels\": 3504,"
+        - generic [ref=f1e473]:
+          - time [ref=f1e474]: 22:39:35
+          - text: "\"camera_connected\": true,"
+        - generic [ref=f1e475]:
+          - time [ref=f1e476]: 22:39:35
+          - text: "\"motion_ready\": false,"
+        - generic [ref=f1e477]:
+          - time [ref=f1e478]: 22:39:35
+          - text: "\"can_connected\": false,"
+        - generic [ref=f1e479]:
+          - time [ref=f1e480]: 22:39:35
+          - text: "\"rgb_bytes\": 343542,"
+        - generic [ref=f1e481]:
+          - time [ref=f1e482]: 22:39:35
+          - text: "\"packed_mask_bytes\": 38400,"
+        - generic [ref=f1e483]:
+          - time [ref=f1e484]: 22:39:35
+          - text: "\"request_s\": 0.3050279170001886,"
+        - generic [ref=f1e485]:
+          - time [ref=f1e486]: 22:39:35
+          - text: "\"total_s\": 0.4052442119996158,"
+        - generic [ref=f1e487]:
+          - time [ref=f1e488]: 22:39:35
+          - text: "\"server_inference_s\": 0.2006185420032125"
+        - generic [ref=f1e489]:
+          - time [ref=f1e490]: 22:39:35
+          - text: "}"
+      - generic [ref=f1e122]: 页面关闭不会自动取消板端任务

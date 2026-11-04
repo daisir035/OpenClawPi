@@ -1,0 +1,27 @@
+{
+  "mode": "arm_only_fixed_place",
+  "place_point_base_m": [
+    0.02,
+    0.35,
+    0.0575
+  ],
+  "assumed_table_top_base_z_m": -0.03,
+  "observation_joints_rad": [
+    1.5707963267948966,
+    1.0471975511965976,
+    -1.0471975511965976,
+    0.0,
+    0.5235987755982988,
+    0.0
+  ],
+  "release_joints_rad": [
+    1.513715513603515,
+    1.8646738952034103,
+    -1.290830689440512,
+    -6.034711092395694e-08,
+    1.0842195942351298,
+    1.5137155917845602
+  ],
+  "gripper_open_m": 0.06,
+  "sampled_collision_check": "201 samples each direction, no self contact or arm/table contact within 0.05 m; table assumed x +/-0.35 m, y 0.15..0.55 m, top z -0.03 m"
+}

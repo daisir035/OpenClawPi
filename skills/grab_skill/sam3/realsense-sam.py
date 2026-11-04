@@ -1,11 +1,11 @@
 import argparse
-import atexit
 import json
 import multiprocessing as mp
 import os
 import queue
 import signal
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -16,6 +16,7 @@ import numpy as np
 try:
     import rclpy
     from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
     from geometry_msgs.msg import TransformStamped, PoseStamped
     from tf2_ros import TransformBroadcaster
     from sensor_msgs.msg import Image, CameraInfo, PointCloud2, PointField
@@ -42,10 +43,14 @@ from PIL import Image as PILImage
 # ------------------- 机械臂相关配置（与 heihei.py 一致）-------------------
 ROBOT_TYPE = "piper"
 CAN_CHANNEL = "can0"
-TCP_OFFSET = [0.0, 0.0, 0.10, 0.0, 0.0, 0.0]  # TCP Z 轴 +14cm
+TCP_OFFSET = [0.0, 0.0, 0.1358, 0.0, 0.0, 0.0]  # TCP Z 轴 +13.58cm
 SPEED_PERCENT = 30
 MOTION_TIMEOUT = 15.0
-POSE_SAVE_FILE = "/home/kling/Github/OpenClawPi/skills/grab_skill/sam3/recorded_j6_pose.json"  # J6 法兰位姿保存路径（与 heihei 共用）
+POSE_SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recorded_j6_pose.json")  # J6 法兰位姿保存路径（与 heihei 共用）
+# 狗背两侧共享观察配置（grab.joint_degrees），--observation shared 时使用
+OBSERVATION_PROFILE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "dog_arm", "observation_poses.json")
 GRIPPER_MAX_WIDTH = 0.1  # 夹爪最大开口 (m)
 GRIPPER_MIN_WIDTH = 0.0  # 夹爪最小开口 (m)
 GRIPPER_FORCE = 2.0  # 夹爪夹持力 (N)
@@ -55,15 +60,15 @@ DEPTH_SCALE_ROS = 0.001  # 每个深度单位对应的米数（mm -> m）
 
 # J6 到相机坐标系的变换 [x, y, z, qx, qy, qz, qw]（与 j6_pose_tf_node.py 一致）
 # 即 T_j6_to_camera，用于 T_result = T_j6 @ T_j6_to_camera（相机在基座系下）
-# 手眼标定结果更新于 2026-04-08
+# 手眼标定结果更新于 2026-10-30
 J6_TO_CAMERA = [
-    -0.07641990892157852,   # x
-    0.03974314549949072,    # y
-    0.03669946574008707,    # z
-    -0.1362927116623499,    # qx
-    0.12092307058927487,    # qy
-    -0.6929043228540119,    # qz
-    0.6976284878910897,     # qw
+    -0.07275644127258876,   # x
+    0.03791068622426816,    # y
+    0.0627231221664346,     # z
+    -0.13811465529432848,   # qx
+    0.13853707556273198,    # qy
+    -0.6987380989301556,    # qz
+    0.6881111027958545,     # qw
 ]
 
 # ROS TF 坐标系名称
@@ -88,7 +93,7 @@ T_CAMLINK_TO_COLOR_OPTICAL = [
 CAMERA_OPTICAL_FRAME = "camera_color_optical_frame"
 
 # RealSense ROS2 相机节点：程序内自动拉起/退出
-CAMERA_WS_PATH = "/home/kling/piper_ros"
+CAMERA_WS_PATH = "/home/dell/piper_ros"
 CAMERA_SETUP_SCRIPT = os.path.join(CAMERA_WS_PATH, "install", "setup.sh")
 CAMERA_LAUNCH_CMD = "ros2 launch realsense2_camera rs_align_depth_launch.py"
 CAMERA_LAUNCH_SHELL_CMD = (
@@ -170,13 +175,13 @@ def start_camera_launch():
             cwd=CAMERA_WS_PATH,
             start_new_session=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=None,
         )
         print("[Camera] RealSense launch 已启动，等待数秒使节点就绪...")
         time.sleep(5)
         if proc.poll() is not None:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            print(f"[Camera] launch 进程已异常退出: {err}")
+            print("[Camera] launch 进程已异常退出")
+            stop_camera_launch(proc)
             return None
         return proc
     except Exception as e:
@@ -184,118 +189,24 @@ def start_camera_launch():
         return None
 
 
-# def stop_camera_launch(proc, timeout=10):
-#     """终止由 start_camera_launch 拉起的进程（及其进程组）。"""
-#     if proc is None:
-#         return
-#     try:
-#         if proc.poll() is None:
-#             pgid = os.getpgid(proc.pid)
-#             os.killpg(pgid, signal.SIGTERM)
-#             proc.wait(timeout=timeout)
-#     except ProcessLookupError:
-#         pass
-#     except Exception as e:
-#         print(f"[Camera] 关闭 launch 时出错: {e}")
-#         try:
-#             proc.kill()
-#             proc.wait(timeout=3)
-#         except Exception:
-#             pass
 def stop_camera_launch(proc, timeout=10):
-    """
-    终止由 start_camera_launch 拉起的进程（及其进程组）。
-    优雅终止顺序：SIGINT -> SIGTERM -> SIGKILL
-    并清理 ROS2/FastDDS 残留资源。
-    """
+    """Stop only the process group created by this invocation."""
     if proc is None:
         return
-
-    pgid = None
-    try:
-        pgid = os.getpgid(proc.pid)
-    except ProcessLookupError:
-        pass  # 进程已终止
-
-    # ========== 第1步：尝试优雅终止 (SIGINT，相当于 Ctrl+C) ==========
-    try:
-        if pgid:
-            os.killpg(pgid, signal.SIGINT)
-        elif proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-
-        # 等待进程自然退出
-        proc.wait(timeout=3)
-        print("[Camera] Launch 进程已优雅终止")
-    except (subprocess.TimeoutExpired, ProcessLookupError):
-        pass  # 超时或进程已退出，继续下一步
-    except Exception as e:
-        print(f"[Camera] SIGINT 发送失败: {e}")
-
-    # ========== 第2步：如果还在，发送 SIGTERM ==========
-    try:
-        if proc.poll() is None and pgid:
-            os.killpg(pgid, signal.SIGTERM)
-            proc.wait(timeout=timeout)
-            print("[Camera] Launch 进程已 SIGTERM 终止")
-    except subprocess.TimeoutExpired:
-        print("[Camera] SIGTERM 超时，准备强制终止...")
-    except ProcessLookupError:
-        pass
-    except Exception as e:
-        print(f"[Camera] SIGTERM 发送失败: {e}")
-
-    # ========== 第3步：强制终止 (SIGKILL) ==========
-    try:
-        if proc.poll() is None and pgid:
-            os.killpg(pgid, signal.SIGKILL)
-            proc.wait(timeout=3)
-            print("[Camera] Launch 进程已强制终止")
-    except Exception:
+    # start_new_session=True makes the launch PID its process-group ID. Keep
+    # signalling this group even if the shell exits before its children.
+    for sig, delay in ((signal.SIGINT, 3), (signal.SIGTERM, timeout), (signal.SIGKILL, 2)):
         try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
-
-    # ========== 第4步：停止 ROS2 Daemon ==========
-    try:
-        subprocess.run(
-            ["ros2", "daemon", "stop"],
-            capture_output=True,
-            timeout=5
-        )
-        print("[Camera] ROS2 Daemon 已停止")
-    except Exception:
-        pass
-
-    # ========== 第5步：清理残留 RealSense 进程 ==========
-    for pattern in ["realsense2_camera", "camera/camera"]:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
         try:
-            subprocess.run(
-                ["pkill", "-9", "-f", pattern],
-                capture_output=True,
-                timeout=2
-            )
-        except Exception:
-            pass
+            proc.wait(timeout=delay)
+        except subprocess.TimeoutExpired:
+            continue
+    if proc.stderr is not None:
+        proc.stderr.close()
 
-    # ========== 第6步：清理 FastDDS 共享内存和信号量 ==========
-    try:
-        import glob
-
-        shm_files = glob.glob("/dev/shm/fastrtps_*") + glob.glob(
-            "/dev/shm/sem.fastrtps_*"
-        )
-        for f in shm_files:
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        if shm_files:
-            print(f"[Camera] 已清理 {len(shm_files)} 个 FastDDS 残留文件")
-    except Exception:
-        pass
 
 # 无保存文件时的 fallback：相机在基座系下的齐次矩阵（仅当未按 D 记录过时使用）
 T_BASE_CAM_FALLBACK = np.array(
@@ -340,6 +251,9 @@ def rotation_matrix_to_euler(R):
 
 def pose_to_homogeneous_matrix(pose):
     """[x,y,z,roll,pitch,yaw] -> 4x4 齐次矩阵"""
+    pose = np.asarray(pose, dtype=np.float64)
+    if pose.shape != (6,) or not np.isfinite(pose).all():
+        raise ValueError("法兰位姿必须为 6 个有限数值")
     x, y, z = pose[0], pose[1], pose[2]
     roll, pitch, yaw = pose[3], pose[4], pose[5]
     R = euler_to_rotation_matrix(roll, pitch, yaw)
@@ -357,6 +271,48 @@ def homogeneous_to_pose(T):
     return [float(x), float(y), float(z), float(roll), float(pitch), float(yaw)]
 
 
+def flange_pose_error(target, actual):
+    position_error = float(np.linalg.norm(np.asarray(target[:3]) - np.asarray(actual[:3])))
+    R_target = euler_to_rotation_matrix(*target[3:])
+    R_actual = euler_to_rotation_matrix(*actual[3:])
+    cos_angle = (np.trace(R_target.T @ R_actual) - 1.0) * 0.5
+    rotation_error = float(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
+    return position_error, rotation_error
+
+
+def wait_for_flange_pose(robot, target, timeout=MOTION_TIMEOUT):
+    time.sleep(0.2)
+    start_t = time.monotonic()
+    while time.monotonic() - start_t < timeout:
+        actual_msg = robot.get_flange_pose()
+        if actual_msg is not None:
+            position_error, rotation_error = flange_pose_error(target, actual_msg.msg)
+            if position_error <= 0.01 and rotation_error <= np.deg2rad(5.0):
+                return True
+        time.sleep(0.1)
+    actual_msg = robot.get_flange_pose()
+    actual = actual_msg.msg if actual_msg is not None else None
+    print(f"[Robot] 法兰位姿未到位: target={target}, actual={actual}")
+    return False
+
+
+def wait_for_joint_angles(robot, target, timeout=MOTION_TIMEOUT):
+    time.sleep(0.2)
+    start_t = time.monotonic()
+    target_array = np.asarray(target, dtype=np.float64)
+    while time.monotonic() - start_t < timeout:
+        actual_msg = robot.get_joint_angles()
+        if actual_msg is not None:
+            error = (np.asarray(actual_msg.msg) - target_array + np.pi) % (2.0 * np.pi) - np.pi
+            if np.max(np.abs(error)) <= 0.03:
+                return True
+        time.sleep(0.1)
+    actual_msg = robot.get_joint_angles()
+    actual = actual_msg.msg if actual_msg is not None else None
+    print(f"[Robot] 关节角未到位: target={target}, actual={actual}")
+    return False
+
+
 def quat_pose_to_homogeneous_matrix(pose7):
     """[x, y, z, qx, qy, qz, qw] -> 4x4 齐次矩阵"""
     x, y, z = pose7[0], pose7[1], pose7[2]
@@ -370,6 +326,11 @@ def quat_pose_to_homogeneous_matrix(pose7):
 
 def quaternion_to_rotation_matrix(qx, qy, qz, qw):
     """四元数 (x, y, z, w) -> 3x3 旋转矩阵"""
+    q = np.asarray([qx, qy, qz, qw], dtype=np.float64)
+    norm = np.linalg.norm(q)
+    if not np.isfinite(q).all() or norm < 1e-12:
+        raise ValueError("无效标定四元数")
+    qx, qy, qz, qw = q / norm
     return np.array(
         [
             [
@@ -441,10 +402,25 @@ def load_T_result_from_saved_j6():
         return None
 
 
+def load_shared_grab_observation(path=OBSERVATION_PROFILE_FILE, require_ready=True):
+    """读取共享配置 grab.joint_degrees，返回弧度关节角；require_ready 时 execution_ready 非 true 则拒绝。"""
+    with open(path, encoding="utf-8") as f:
+        profile = json.load(f)
+    if profile.get("angle_unit") != "degree":
+        raise ValueError("共享观察配置 angle_unit 必须为 degree")
+    degrees = np.asarray(profile["grab"]["joint_degrees"], dtype=np.float64)
+    if degrees.shape != (6,) or not np.isfinite(degrees).all():
+        raise ValueError("共享观察配置 grab.joint_degrees 必须为 6 个有限数")
+    if require_ready and profile.get("execution_ready") is not True:
+        raise RuntimeError("共享观察配置 execution_ready 不是 true，未经实机验证不下发")
+    return np.deg2rad(degrees).tolist()
+
+
 def init_robot_and_gripper():
     """
     初始化机械臂与夹爪（与 heihei 一致）。失败时返回 (None, None)，主程序可仅做视觉。
     """
+    robot = end_effector = None
     try:
         from pyAgxArm import create_agx_arm_config, AgxArmFactory
 
@@ -463,6 +439,13 @@ def init_robot_and_gripper():
             raise ConnectionError("机械臂通信异常")
         if not end_effector.is_ok():
             raise ConnectionError("夹爪通信异常")
+        status = robot.get_arm_status()
+        ctrl_mode = status.msg.ctrl_mode if status is not None else None
+        if getattr(ctrl_mode, "value", ctrl_mode) == 2:
+            robot.reset()
+            time.sleep(0.5)
+            robot.set_follower_mode()
+            time.sleep(0.5)
         robot.set_tcp_offset(TCP_OFFSET)
         # 使能
         for _ in range(1000):
@@ -476,6 +459,7 @@ def init_robot_and_gripper():
         print("[Robot] 机械臂与夹爪初始化完成")
         return robot, end_effector
     except Exception as e:
+        safe_shutdown_robot(robot, end_effector)
         print(f"[Robot] 初始化失败（将仅做视觉，不控制机械臂）: {e}")
         return None, None
 
@@ -487,7 +471,7 @@ def compute_grasp_from_pca_aabb(pts_base, gripper_max_opening=0.1):
     输入点云应为滤波后、基座系下的点云；返回 (center, R_grasp) 或 None。
     """
     pts = np.asarray(pts_base, dtype=np.float64)
-    if pts.shape[0] < 4:
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 4 or not np.isfinite(pts).all():
         return None
     # 1) 中心点（对应 pcl::compute3DCentroid）
     pca_centroid = np.mean(pts, axis=0)
@@ -595,29 +579,37 @@ def align_grasp_x_toward_base(R_grasp, T_cam_to_base):
 
 
 def save_pose_to_file(j6_pose):
-    """将 J6 法兰位姿保存到 POSE_SAVE_FILE"""
+    """Validate and atomically replace the observation pose."""
+    pose_to_homogeneous_matrix(j6_pose)
+    temporary = None
     try:
-        with open(POSE_SAVE_FILE, "w", encoding="utf-8") as f:
-            json.dump(j6_pose, f, indent=4)
-        print(f"[Robot] J6 法兰位姿已保存: {POSE_SAVE_FILE}")
-    except Exception as e:
-        print(f"[Robot] 保存位姿失败: {e}")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=os.path.dirname(POSE_SAVE_FILE),
+                                         delete=False) as f:
+            temporary = f.name
+            json.dump(list(j6_pose), f, indent=4)
+        os.replace(temporary, POSE_SAVE_FILE)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+    print(f"[Robot] J6 法兰位姿已保存: {POSE_SAVE_FILE}")
 
 
-def safe_shutdown_robot(robot, end_effector):
-    """安全失能机械臂与夹爪"""
-    if robot is not None:
+def safe_shutdown_robot(robot, end_effector, *, completed=False):
+    """Stop an interrupted motion, keep grip/holding torque, release CAN resources."""
+    if robot is None:
+        return
+    try:
+        if not completed:
+            robot.electronic_emergency_stop()
+    except Exception as exc:
+        print(f"[Robot] 停止请求失败: {exc}")
+    finally:
         try:
-            robot.disable(joint_index=255)
-            print("[Robot] 机械臂已失能")
-        except Exception:
-            pass
-    if end_effector is not None:
-        try:
-            end_effector.disable_gripper()
-            print("[Robot] 夹爪已失能")
-        except Exception:
-            pass
+            robot.disconnect()
+        except Exception as exc:
+            print(f"[Robot] 断开连接失败: {exc}")
+
 
 def sam_results_to_masklet_outputs(results, img_h, img_w):
     """
@@ -679,7 +671,7 @@ def sam_worker(
     print(f"[SAM Worker] 使用设备: {device}")
 
     checkpoint_path = (
-        "/home/kling/.cache/modelscope/hub/models/facebook/sam3/sam3.pt"
+        "/home/dell/.cache/modelscope/hub/models/facebook/sam3/sam3.pt"
     )
     print(f"[SAM Worker] 加载 SAM3 模型: {checkpoint_path}")
     model = build_sam3_image_model(
@@ -701,17 +693,16 @@ def sam_worker(
         while True:
             # 使用timeout定期检查退出信号，提高响应速度
             try:
-                frame_rgb = input_q.get(timeout=1.0)
+                packet = input_q.get(timeout=1.0)
             except queue.Empty:
                 # 超时后继续循环，检查是否应该退出
                 continue
 
-            if frame_rgb is None:
+            if packet is None:
                 print("[SAM Worker] 收到退出信号，结束进程。")
                 break
 
-            if not isinstance(frame_rgb, np.ndarray):
-                continue
+            frame_rgb = packet["rgb"]
 
             # 无阻塞检查是否有新的 prompt
             try:
@@ -757,6 +748,8 @@ def sam_worker(
                     pass
                 output_q.put_nowait(
                     {
+                        "snapshot": packet,
+                        "prompt": current_prompt,
                         "overlay": overlay_rgb,
                         "masks": per_object_masks,
                         "ids": sam_outputs["out_obj_ids"],
@@ -770,7 +763,7 @@ def sam_worker(
                     gc.collect()
 
             except Exception as e:
-                print(f"[SAM Worker] 推理异常: {e}")
+                raise RuntimeError(f"SAM 推理失败: {e}") from e
 
 
 class RealSenseAlignAdvanced:
@@ -785,6 +778,7 @@ class RealSenseAlignAdvanced:
         node=None,
         tf_broadcaster=None,
         auto_mode=False,
+        observation_joints=None,
     ):
         # 机械臂（可选）：None 时仅视觉，不下发抓取
         self.robot = robot
@@ -807,6 +801,7 @@ class RealSenseAlignAdvanced:
             print("[T_result] 已从 J6 位姿文件加载并计算 T_result")
         # 按 p 计算出的最佳抓取姿态（基座系 4x4），按 g 时下发
         self.best_grasp_T = None
+        self.best_grasp_snapshot = None
         # 主臂/普通模式及记录的 J6 位姿（A/D/S/X 与 heihei 一致）
         self.is_master_mode = False
         self.recorded_j6_pose = None
@@ -816,15 +811,22 @@ class RealSenseAlignAdvanced:
                     self.recorded_j6_pose = json.load(f)
             except Exception:
                 pass
+        # 共享关节观察位姿（弧度）；None 时观察使用 recorded_j6_pose 的 move_p
+        self.observation_joints = observation_joints
 
         # 深度裁剪参数（用于去背景）
         self.depth_clipping_distance = 1.0  # 默认裁剪距离（米）
         self.running = False
         # 自动化模式（--auto）：状态机 self._auto_state，时间戳 self._auto_state_ts
         self.auto_mode = bool(auto_mode)
-        self._auto_state = 0  # 0=等SAM就绪 1=X 2=q 3=p 4=delay2s 5=g 6=e 7=x 8=s 9=退出
+        self._auto_state = 0  # 0=等SAM就绪 1=q 2=等待识别 3=p 4=delay2s 5=e 6=s 8=退出 10=识别失败 11=失败退出
         self._auto_state_ts = 0.0
         self._auto_p_retries = 0
+        self.last_snapshot = None
+        self._last_attempt_id = None
+        self._minimum_capture_time = 0.0
+        self._last_progress = time.monotonic()
+        self.workflow_completed = False
 
         # 点云与抓取可视化发布（基于 /camera/camera/aligned_depth_to_color/image_raw，坐标系为 camera_color_optical_frame）
         if _ROS_AVAILABLE and self._node is not None:
@@ -849,12 +851,11 @@ class RealSenseAlignAdvanced:
 
         # OpenCV窗口配置
         self.window_name = "RealSense + SAM3 Realtime"
-        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(self.window_name, 1280, 720)
-        # 创建滑块控制裁剪距离（0~6米，步长0.01）
-        cv2.createTrackbar(
-            "Depth Clip (m)", self.window_name, 100, 600, self.on_trackbar_change
-        )
+        self.headless = self.auto_mode
+        if not self.headless:
+            self._create_window()
+
+        # SAM queues and camera state are initialized below.
 
         # SAM3 推理相关（通过子进程通信）
         self.text_prompt = text_prompt
@@ -879,6 +880,46 @@ class RealSenseAlignAdvanced:
         self._latest_color = None  # BGR8, np.ndarray[h,w,3]
         self._latest_depth = None  # uint16, 对齐到彩色，np.ndarray[h,w]
         self._have_cam_info = False
+        self._color_stamp = self._depth_stamp = None
+        self._color_received = self._depth_received = 0.0
+        self._depth_scale_ros = DEPTH_SCALE_ROS
+
+        # pyrealsense2 直连模式（当 ROS2 不可用时的回退方案）
+        self._rs_pipeline = None
+        self._rs_align = None
+        self._use_direct_rs = not (_ROS_AVAILABLE and self._node is not None)
+        if self._use_direct_rs:
+            try:
+                self._rs_pipeline = rs.pipeline()
+                rs_config = rs.config()
+                rs_config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+                rs_config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+                profile = self._rs_pipeline.start(rs_config)
+                self._rs_align = rs.align(rs.stream.color)
+                # 从 pyrealsense2 获取相机内参
+                color_stream = profile.get_stream(rs.stream.color)
+                intrinsics = color_stream.as_video_stream_profile().get_intrinsics()
+                self.fx = intrinsics.fx
+                self.fy = intrinsics.fy
+                self.cx = intrinsics.ppx
+                self.cy = intrinsics.ppy
+                self._have_cam_info = True
+                depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
+                self._depth_scale_direct = depth_scale
+                print(f"[Direct RS] pyrealsense2 直连模式已启动")
+                print(f"[Intrinsics] fx={self.fx:.2f}, fy={self.fy:.2f}, cx={self.cx:.2f}, cy={self.cy:.2f} (from pyrealsense2)")
+                # 预热几帧
+                for _ in range(30):
+                    self._rs_pipeline.wait_for_frames()
+                print("[Direct RS] 预热完成，开始实时推理")
+            except Exception as e:
+                print(f"[Direct RS] pyrealsense2 初始化失败: {e}")
+                if self._rs_pipeline is not None:
+                    try:
+                        self._rs_pipeline.stop()
+                    except Exception:
+                        pass
+                raise RuntimeError("RealSense 初始化失败") from e
 
         if _ROS_AVAILABLE and self._node is not None and self.bridge is not None:
             # 颜色图
@@ -886,22 +927,31 @@ class RealSenseAlignAdvanced:
                 Image,
                 "/camera/camera/color/image_raw",
                 self._color_cb,
-                10,
+                qos_profile_sensor_data,
             )
             # 已对齐到彩色的深度图
             self._depth_sub = self._node.create_subscription(
                 Image,
                 "/camera/camera/aligned_depth_to_color/image_raw",
                 self._depth_cb,
-                10,
+                qos_profile_sensor_data,
             )
             # 对齐深度图的相机内参（/camera/camera/aligned_depth_to_color/camera_info）
             self._caminfo_sub = self._node.create_subscription(
                 CameraInfo,
                 "/camera/camera/aligned_depth_to_color/camera_info",
                 self._caminfo_cb,
-                10,
+                qos_profile_sensor_data,
             )
+
+    def _create_window(self):
+        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.window_name, 1280, 720)
+        # 创建滑块控制裁剪距离（0~6米，步长0.01）
+        cv2.createTrackbar(
+            "Depth Clip (m)", self.window_name, 100, 600, self.on_trackbar_change
+        )
+
 
     def _color_cb(self, msg: Image):
         if self.bridge is None:
@@ -910,6 +960,8 @@ class RealSenseAlignAdvanced:
             # RealSense ROS 默认编码为 rgb8/bgr8，这里统一转成 BGR，便于 OpenCV 使用
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
             self._latest_color = cv_image
+            self._color_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            self._color_received = time.monotonic()
         except Exception as e:
             print(f"[ROS Camera] 颜色图转换失败: {e}")
 
@@ -919,7 +971,12 @@ class RealSenseAlignAdvanced:
         try:
             # 深度图通常为 16UC1（单位 mm），保留为 uint16，在主循环中乘以 DEPTH_SCALE_ROS 得到米
             depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+            if msg.encoding not in ("16UC1", "32FC1"):
+                raise ValueError(f"不支持的深度编码: {msg.encoding}")
+            self._depth_scale_ros = 1.0 if msg.encoding == "32FC1" else DEPTH_SCALE_ROS
             self._latest_depth = depth
+            self._depth_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            self._depth_received = time.monotonic()
         except Exception as e:
             print(f"[ROS Camera] 深度图转换失败: {e}")
 
@@ -928,7 +985,7 @@ class RealSenseAlignAdvanced:
         if self._have_cam_info:
             return
         # msg.k 是长度为 9 的数组，不能直接在 if 中作为布尔判定
-        if len(msg.k) == 9:
+        if len(msg.k) == 9 and np.isfinite(msg.k).all() and msg.k[0] > 0 and msg.k[4] > 0:
             self.fx = float(msg.k[0])
             self.fy = float(msg.k[4])
             self.cx = float(msg.k[2])
@@ -1221,7 +1278,7 @@ class RealSenseAlignAdvanced:
         if self.is_master_mode:
             self.robot.reset()
             time.sleep(0.5)
-            self.robot.set_slave_mode()
+            self.robot.set_follower_mode()
             time.sleep(0.5)
             if not self._enable_robot_joints():
                 print("[Robot] 使能失败")
@@ -1232,7 +1289,10 @@ class RealSenseAlignAdvanced:
             print("[Robot] 已切换到普通模式")
         my_flange_pose_msg = self.robot.get_flange_pose()
         print("my_flange_pose_msg:", my_flange_pose_msg)
-        self.recorded_j6_pose = my_flange_pose_msg.msg
+        if my_flange_pose_msg is None:
+            raise RuntimeError("未收到法兰反馈，不能记录位姿")
+        pose_to_homogeneous_matrix(my_flange_pose_msg.msg)
+        self.recorded_j6_pose = list(my_flange_pose_msg.msg)
         save_pose_to_file(self.recorded_j6_pose)
         print("[Robot] 位姿已记录并保存，J6:", [round(p, 4) for p in self.recorded_j6_pose])
         T_j6 = pose_to_homogeneous_matrix(self.recorded_j6_pose)
@@ -1244,84 +1304,92 @@ class RealSenseAlignAdvanced:
         """S：机械臂回零"""
         if self.robot is None:
             print("[Robot] 未连接机械臂")
-            return
+            raise RuntimeError("动作前置条件不满足")
         if self.is_master_mode:
             print("[Robot] 主臂模式下无法回零，请先按 D 切换普通模式")
-            return
+            raise RuntimeError("动作前置条件不满足")
         print("[Robot] 回零中...")
         self.robot.move_j([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        start_t = time.monotonic()
-        while time.monotonic() - start_t < MOTION_TIMEOUT:
-            st = self.robot.get_arm_status()
-            if st and st.msg.motion_status == 0:
-                print("[Robot] 回零完成")
-                return
-            time.sleep(0.1)
-        print("[Robot] 回零超时")
+        if not wait_for_joint_angles(self.robot, [0.0] * 6):
+            raise RuntimeError("[Robot] 回零失败")
+        print("[Robot] 回零完成")
 
     def _restore_recorded_pose(self):
         """X：复现记录的 J6 法兰位姿"""
         if self.robot is None:
             print("[Robot] 未连接机械臂")
-            return
+            raise RuntimeError("动作前置条件不满足")
         if self.is_master_mode:
             print("[Robot] 主臂模式下无法复现，请先按 D 切换普通模式")
-            return
+            raise RuntimeError("动作前置条件不满足")
         if self.recorded_j6_pose is None:
             print("[Robot] 未记录位姿，请先按 D 记录")
-            return
+            raise RuntimeError("动作前置条件不满足")
         print("[Robot] 复现 J6 位姿...")
+        pose_to_homogeneous_matrix(self.recorded_j6_pose)
         self.robot.move_p(self.recorded_j6_pose)
-        start_t = time.monotonic()
-        while time.monotonic() - start_t < MOTION_TIMEOUT:
-            st = self.robot.get_arm_status()
-            if st and st.msg.motion_status == 0:
-                print("[Robot] 位姿复现完成")
-                return
-            time.sleep(0.1)
-        print("[Robot] 复现超时")
+        if not wait_for_flange_pose(self.robot, self.recorded_j6_pose):
+            raise RuntimeError("[Robot] 位姿复现失败")
+        print("[Robot] 位姿复现完成")
+
+    def _move_to_observation(self):
+        """自动流程观察：有共享关节位姿时 move_j 到位，否则复现记录的法兰位姿"""
+        if self.observation_joints is None:
+            self._restore_recorded_pose()
+            return
+        if self.robot is None or self.is_master_mode:
+            print("[Robot] 未连接机械臂或处于主臂模式")
+            raise RuntimeError("动作前置条件不满足")
+        print("[Robot] 移动到共享关节观察位姿...")
+        self.robot.move_j(list(self.observation_joints))
+        if not wait_for_joint_angles(self.robot, self.observation_joints):
+            raise RuntimeError("[Robot] 观察位姿未到位")
+        print("[Robot] 观察位姿到位")
 
     def _gripper_max(self):
         """Q：夹爪开到最大"""
         if self.end_effector is None:
             print("[Robot] 未连接夹爪")
-            return
+            raise RuntimeError("动作前置条件不满足")
         try:
             self.end_effector.move_gripper(width=GRIPPER_MAX_WIDTH, force=GRIPPER_FORCE)
             time.sleep(1.0)
             print(f"[Robot] 夹爪已开到最大 ({GRIPPER_MAX_WIDTH*100}cm)")
         except Exception as e:
-            print(f"[Robot] 夹爪控制失败: {e}")
+            raise RuntimeError(f"夹爪控制失败: {e}") from e
 
     def _gripper_min(self):
         """E：夹爪闭合到最小"""
         if self.end_effector is None:
             print("[Robot] 未连接夹爪")
-            return
+            raise RuntimeError("动作前置条件不满足")
         try:
             self.end_effector.move_gripper(width=GRIPPER_MIN_WIDTH, force=GRIPPER_FORCE)
             time.sleep(1.0)
             print("[Robot] 夹爪已闭合")
         except Exception as e:
-            print(f"[Robot] 夹爪控制失败: {e}")
+            raise RuntimeError(f"夹爪控制失败: {e}") from e
 
     def _compute_grasp_from_current_frame(self, original_color_image):
         """
         基于当前帧（original_color_image + self._latest_depth + self.last_masks）计算点云与抓取姿态。
         设置 self.best_grasp_T，发布 AABB/抓取 Marker；返回 (是否检测到有效目标, all_pts, all_cols)。
         """
-        if (
-            self._latest_depth is None
-            or self.last_masks is None
-            or self.last_obj_ids is None
-            or self.fx is None
-            or self.fy is None
-        ):
+        self.best_grasp_T = None
+        self.best_grasp_snapshot = None
+        snapshot = self.last_snapshot
+        if (snapshot is None or self.last_masks is None or self.last_obj_ids is None
+                or snapshot["captured_at"] < self._minimum_capture_time
+                or time.monotonic() - snapshot["captured_at"] > 15.0):
             return False, [], []
-        depth_raw = self._latest_depth.copy()
-        h_d, w_d = depth_raw.shape
-        depth_m = depth_raw.astype(np.float32) * float(DEPTH_SCALE_ROS)
-        color_rgb = cv2.cvtColor(original_color_image, cv2.COLOR_BGR2RGB)
+        depth_m = snapshot["depth_m"]
+        depth_raw = depth_m
+        h_d, w_d = depth_m.shape
+        color_rgb = snapshot["rgb"]
+        fx, fy, cx, cy = snapshot["intrinsics"]
+        T_camera = snapshot["T_camera"]
+        if color_rgb.shape[:2] != depth_m.shape:
+            return False, [], []
         best_grasp_score = -1.0
         best_grasp_T_cam = None
         all_pts = []
@@ -1333,22 +1401,18 @@ class RealSenseAlignAdvanced:
                 break
             mask = mask_arr
             if mask.shape != depth_raw.shape:
-                mask = cv2.resize(
-                    mask.astype(np.uint8),
-                    (w_d, h_d),
-                    interpolation=cv2.INTER_NEAREST,
-                )
+                continue
             mask = mask.astype(bool)
-            valid = (depth_m > 0.0) & mask
+            valid = np.isfinite(depth_m) & (depth_m > 0.0) & (depth_m <= self.depth_clipping_distance) & mask
             ys, xs = np.where(valid)
             if ys.size == 0:
                 continue
             z_cam = depth_m[ys, xs]
             x_cam = (
-                (xs.astype(np.float32) - float(self.cx)) * z_cam / float(self.fx)
+                (xs.astype(np.float32) - float(cx)) * z_cam / float(fx)
             )
             y_cam = (
-                (ys.astype(np.float32) - float(self.cy)) * z_cam / float(self.fy)
+                (ys.astype(np.float32) - float(cy)) * z_cam / float(fy)
             )
             pts_cam = np.stack([x_cam, y_cam, z_cam], axis=1)
             cols = color_rgb[ys, xs].astype(np.float32) / 255.0
@@ -1365,7 +1429,12 @@ class RealSenseAlignAdvanced:
             pcd_show = pcd_denoised if len(pcd_denoised.points) > 0 else pcd_raw
             all_pts.append(np.asarray(pcd_show.points, dtype=np.float32))
             all_cols.append(np.asarray(pcd_show.colors, dtype=np.float32))
-            obb = pcd_show.get_oriented_bounding_box()
+            if len(pcd_show.points) < 4:
+                continue
+            try:
+                obb = pcd_show.get_oriented_bounding_box(robust=True)
+            except RuntimeError:
+                continue
             center_obb = obb.center
             R_obb = obb.R
             pts_for_grasp = np.asarray(pcd_show.points, dtype=np.float64)
@@ -1380,7 +1449,7 @@ class RealSenseAlignAdvanced:
             if result is None:
                 continue
             center, R_grasp = result
-            R_grasp = align_grasp_x_toward_base(R_grasp, self.T_result)
+            R_grasp = align_grasp_x_toward_base(R_grasp, T_camera)
             T_grasp_cam = np.eye(4, dtype=np.float32)
             T_grasp_cam[:3, :3] = R_grasp
             T_grasp_cam[:3, 3] = center
@@ -1421,8 +1490,9 @@ class RealSenseAlignAdvanced:
             T_grasp_cam_h = np.eye(4, dtype=np.float32)
             T_grasp_cam_h[:3, :3] = best_grasp_T_cam[:3, :3]
             T_grasp_cam_h[:3, 3] = best_grasp_T_cam[:3, 3]
-            T_grasp_base = (self.T_result @ T_grasp_cam_h).astype(np.float32)
+            T_grasp_base = (T_camera @ T_grasp_cam_h).astype(np.float32)
             self.best_grasp_T = T_grasp_base
+            self.best_grasp_snapshot = snapshot
             print(
                 "[GRASP] 选中的最佳抓取姿态（基座坐标系下 4x4 齐次矩阵）:\n",
                 self.best_grasp_T,
@@ -1438,62 +1508,195 @@ class RealSenseAlignAdvanced:
         """执行 g 功能：下发当前最佳抓取姿态并等待机械臂到达。"""
         if self.robot is None:
             print("[GRASP] 未连接机械臂，无法下发抓取姿态")
-            return
+            raise RuntimeError("动作前置条件不满足")
         if self.best_grasp_T is None:
             print("[GRASP] 无抓取姿态，请先执行 p 计算")
-            return
-        T_tcp = self.best_grasp_T
-        T_tcp_to_flange = np.eye(4, dtype=np.float32)
-        T_tcp_to_flange[2, 3] = -float(TCP_OFFSET[2])
+            raise RuntimeError("动作前置条件不满足")
+        if self.is_master_mode:
+            raise RuntimeError("示教模式下不能执行抓取")
+        snapshot = self.best_grasp_snapshot
+        if snapshot is None or time.monotonic() - snapshot["captured_at"] > 15.0:
+            raise RuntimeError("抓取观测已过期")
+        actual = self.robot.get_flange_pose()
+        if actual is None:
+            raise RuntimeError("缺少当前法兰反馈")
+        T_camera = pose_to_homogeneous_matrix(actual.msg) @ self._T_j6_to_camera
+        position_error, rotation_error = flange_pose_error(
+            homogeneous_to_pose(snapshot["T_camera"]), homogeneous_to_pose(T_camera))
+        if position_error > 0.01 or rotation_error > np.deg2rad(5):
+            raise RuntimeError("机械臂已偏离抓取观测位姿，请重新识别")
+        T_tcp = self.best_grasp_T.copy()
+        if not np.isfinite(T_tcp).all():
+            raise RuntimeError("[GRASP] 抓取位姿含无效数值，拒绝下发")
+        self.best_grasp_T = T_tcp
+        T_tcp_to_flange = np.linalg.inv(pose_to_homogeneous_matrix(TCP_OFFSET))
         T_flange = (T_tcp @ T_tcp_to_flange).astype(np.float32)
         pose_flange = homogeneous_to_pose(T_flange)
         print("[GRASP] 下发抓取姿态（法兰位姿）:", [round(p, 4) for p in pose_flange])
-        try:
-            self.robot.move_p(pose_flange)
-            start_t = time.monotonic()
-            while True:
-                arm_status = self.robot.get_arm_status()
-                if arm_status and arm_status.msg.motion_status == 0:
-                    print("[GRASP] 机械臂已到达目标位姿")
-                    break
-                if time.monotonic() - start_t > MOTION_TIMEOUT:
-                    print("[GRASP] 运动超时")
-                    break
-                time.sleep(0.1)
-        except Exception as e:
-            print(f"[GRASP] 下发失败: {e}")
+        self.robot.move_p(pose_flange)
+        if not wait_for_flange_pose(self.robot, pose_flange):
+            raise RuntimeError("[GRASP] 机械臂未到达抓取位姿，中止后续动作")
+        print("[GRASP] 机械臂已到达目标位姿")
+
+    def _advance_auto(self, original_color_image):
+        now = time.monotonic()
+        sam_ready = (
+            self.last_masks is not None
+            and self.last_obj_ids is not None
+            and self.fx is not None
+            and (self._use_direct_rs or self._latest_depth is not None)
+        )
+        if self._auto_state == 0:
+            if sam_ready:
+                print("[Auto] SAM3 已就绪，移动到观察位姿")
+                self._move_to_observation()
+                self._minimum_capture_time = time.monotonic()
+                self.last_snapshot = self.last_masks = self.last_obj_ids = None
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 1
+        elif self._auto_state == 1:
+            if now - self._auto_state_ts >= 2.0:
+                print("[Auto] 执行 q（夹爪开）")
+                self._gripper_max()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 2
+        elif self._auto_state == 2:
+            if now - self._auto_state_ts >= 1.0:
+                self._auto_p_retries = 0
+                self._auto_state = 3
+        elif self._auto_state == 3:
+            if self.last_snapshot is None or self.last_snapshot["id"] == self._last_attempt_id:
+                return
+            self._last_attempt_id = self.last_snapshot["id"]
+            found, all_pts, all_cols = self._compute_grasp_from_current_frame(
+                original_color_image
+            )
+            if found:
+                if (
+                    self._pcd_pub is not None
+                    and len(all_pts) > 0
+                    and len(all_cols) > 0
+                ):
+                    pts_cat = np.concatenate(all_pts, axis=0)
+                    cols_cat = np.concatenate(all_cols, axis=0)
+                    stamp = self._node.get_clock().now().to_msg()
+                    msg = make_pointcloud2(
+                        pts_cat, cols_cat, CAMERA_OPTICAL_FRAME, stamp
+                    )
+                    if msg is not None:
+                        self._pcd_pub.publish(msg)
+                print("[Auto] p 检测到有效目标，延迟 2s 后执行 g")
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 4
+            else:
+                self._auto_p_retries += 1
+                if self._auto_p_retries >= 10:
+                    print("[Auto] p 连续 10 次无有效目标，准备回零后退出")
+                    self._auto_state_ts = time.monotonic()
+                    self._auto_state = 10
+        elif self._auto_state == 4:
+            if now - self._auto_state_ts >= 2.0:
+                print("[Auto] 执行 g（下发抓取）")
+                self._do_grasp_move()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 5
+        elif self._auto_state == 5:
+            if now - self._auto_state_ts >= 2.0:
+                print("[Auto] 执行 e（夹爪合）")
+                self._gripper_min()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 6
+        elif self._auto_state == 6:
+            if now - self._auto_state_ts >= 1.0:
+                print("[Auto] 执行 s（回零）")
+                self._move_to_home()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 8
+        elif self._auto_state == 7:
+            if now - self._auto_state_ts >= 2.0:
+                print("[Auto] 执行 s（回零）")
+                self._move_to_home()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 8
+        elif self._auto_state == 8:
+            if now - self._auto_state_ts >= 2.0:
+                self.workflow_completed = True
+                print("[Auto] 动作流程完成；尚未验证物体抓取成功")
+                self.running = False
+                return
+        elif self._auto_state == 10:
+            # SAM3 连续10次无有效目标，执行回零后退出
+            if now - self._auto_state_ts >= 0.5:
+                print("[Auto] 执行 s（回零）")
+                self._move_to_home()
+                self._auto_state_ts = time.monotonic()
+                self._auto_state = 11
+        elif self._auto_state == 11:
+            if now - self._auto_state_ts >= 3.0:
+                print("[Auto] 回零完成，退出程序")
+                raise RuntimeError("连续 10 个识别结果无有效目标")
+        if self._auto_state != getattr(self, "_previous_auto_state", None):
+            self._last_progress = time.monotonic()
+            self._previous_auto_state = self._auto_state
 
     def run(self):
         """主运行函数：RealSense 采集 + SAM3 实时推理"""
         try:
             self.running = True
+            if self.auto_mode and (self.robot is None or self.end_effector is None
+                                   or (self.recorded_j6_pose is None and self.observation_joints is None)):
+                raise RuntimeError("自动抓取需要机械臂、夹爪和有效观察位姿")
 
             with torch.no_grad():
                 while self.running:
                     self.frame_counter += 1
-                    if cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
+                    if self.auto_mode and time.monotonic() - self._last_progress > 120.0:
+                        raise TimeoutError("相机/SAM/自动流程等待超时")
+                    if hasattr(self, "sam_proc") and not self.sam_proc.is_alive():
+                        raise RuntimeError("SAM 子进程已退出")
+                    if not self.headless and cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
                         break
                     # 有机械臂且非主臂模式时，用当前 J6 位姿更新 T_result（相机在基座系下）
                     if self.robot is not None and not self.is_master_mode:
                         fp = self.robot.get_flange_pose()
-                        if fp is not None and len(fp.msg) >= 6:
+                        if fp is None and self.auto_mode:
+                            raise RuntimeError("自动流程缺少法兰反馈")
+                        if fp is not None and len(fp.msg) == 6:
                             T_j6 = pose_to_homogeneous_matrix(fp.msg)
                             self.T_result = (T_j6 @ self._T_j6_to_camera).astype(np.float32)
                     if _ROS_AVAILABLE and self._node is not None:
                         rclpy.spin_once(self._node, timeout_sec=0)
-                    # 有机械臂且非主臂模式时，用当前 J6 位姿更新 T_result（相机在基座系下）
-                    if self.robot is not None and not self.is_master_mode:
-                        fp = self.robot.get_flange_pose()
-                        if fp is not None and len(fp.msg) >= 6:
-                            T_j6 = pose_to_homogeneous_matrix(fp.msg)
-                            self.T_result = (T_j6 @ self._T_j6_to_camera).astype(np.float32)
                     self._publish_tf()
 
-                    # 等待 ROS 相机话题（颜色图 + 对齐深度图）准备就绪
-                    if self._latest_color is None or self._latest_depth is None:
-                        continue
-                    color_image = self._latest_color.copy()
-                    depth_raw = self._latest_depth.copy()
+                    # 获取摄像头帧：优先 ROS，回退到 pyrealsense2 直连
+                    if self._use_direct_rs and self._rs_pipeline is not None:
+                        try:
+                            frames = self._rs_pipeline.wait_for_frames()
+                            aligned_frames = self._rs_align.process(frames)
+                            color_frame = aligned_frames.get_color_frame()
+                            depth_frame = aligned_frames.get_depth_frame()
+                            if not color_frame or not depth_frame:
+                                continue
+                            color_image = np.asanyarray(color_frame.get_data())
+                            depth_raw = np.asanyarray(depth_frame.get_data())
+                            self._latest_depth = depth_raw
+                            captured_at = time.monotonic()
+                            source_id = color_frame.get_frame_number()
+                        except Exception as e:
+                            print(f"[Direct RS] 获取帧失败: {e}")
+                            continue
+                    else:
+                        # 等待 ROS 相机话题（颜色图 + 对齐深度图）准备就绪
+                        if self._latest_color is None or self._latest_depth is None:
+                            continue
+                        if (self._color_stamp is None or self._depth_stamp is None
+                                or abs(self._color_stamp - self._depth_stamp) > 0.02
+                                or time.monotonic() - min(self._color_received, self._depth_received) > 1.0):
+                            continue
+                        color_image = self._latest_color.copy()
+                        depth_raw = self._latest_depth.copy()
+                        captured_at = min(self._color_received, self._depth_received)
+                        source_id = (self._color_stamp, self._depth_stamp)
 
                     # 相机内参应从 CameraInfo 话题获取，若尚未获取则暂不处理
                     if (
@@ -1504,8 +1707,9 @@ class RealSenseAlignAdvanced:
                     ):
                         continue
 
-                    # depth_raw: uint16, 单位 mm -> 转为 m
-                    depth_m = depth_raw.astype(np.float32) * float(DEPTH_SCALE_ROS)
+                    # depth_raw: uint16, 单位取决于来源 -> 转为 m
+                    depth_scale = self._depth_scale_direct if self._use_direct_rs else self._depth_scale_ros
+                    depth_m = depth_raw.astype(np.float32) * float(depth_scale)
 
                     color_image_bg_removed, original_color_image = self.remove_background(
                         color_image,
@@ -1528,14 +1732,13 @@ class RealSenseAlignAdvanced:
                     rgb_for_sam = cv2.cvtColor(original_color_image, cv2.COLOR_BGR2RGB)
 
                     # 往子进程发送当前帧（队列满则丢弃旧帧，避免阻塞和内存堆积）
-                    if self.sam_input_q.full():
-                        try:
-                            while True:
-                                self.sam_input_q.get_nowait()
-                        except queue.Empty:
-                            pass
                     try:
-                        self.sam_input_q.put_nowait(rgb_for_sam)
+                        self.sam_input_q.put_nowait({
+                            "rgb": rgb_for_sam.copy(), "depth_m": depth_m.copy(),
+                            "T_camera": self.T_result.copy(),
+                            "intrinsics": (self.fx, self.fy, self.cx, self.cy),
+                            "captured_at": captured_at, "id": source_id,
+                        })
                     except queue.Full:
                         pass
 
@@ -1543,6 +1746,9 @@ class RealSenseAlignAdvanced:
                     try:
                         while True:
                             data = self.sam_output_q.get_nowait()
+                            if data["prompt"] != self.text_prompt or data["snapshot"]["captured_at"] < self._minimum_capture_time:
+                                continue
+                            self.last_snapshot = data["snapshot"]
                             self.last_overlay_bgr = cv2.cvtColor(
                                 data["overlay"], cv2.COLOR_RGB2BGR
                             )
@@ -1551,18 +1757,12 @@ class RealSenseAlignAdvanced:
                     except queue.Empty:
                         pass
 
-                    # ===== 组合深度/RGB 画中画 =====
-                    # 主画面：去背景后的彩色图
-                    final_display_image = color_image_bg_removed.copy()
-
-                    # 深度图画中画（右上角）
-                    depth_pip = cv2.resize(depth_colormap, (pip_w, pip_h))
-                    depth_pip_x = w - pip_w - margin
-                    depth_pip_y = margin
-                    final_display_image[
-                        depth_pip_y : depth_pip_y + pip_h,
-                        depth_pip_x : depth_pip_x + pip_w,
-                    ] = depth_pip
+                    # ===== 组合画面 =====
+                    # 主画面：优先显示 SAM3 分割结果，没有时显示去背景的彩色图
+                    if self.last_overlay_bgr is not None:
+                        final_display_image = self.last_overlay_bgr.copy()
+                    else:
+                        final_display_image = color_image_bg_removed.copy()
 
                     # 原始 RGB 画中画（右下角）
                     rgb_pip = cv2.resize(original_color_image, (pip_w, pip_h))
@@ -1572,16 +1772,6 @@ class RealSenseAlignAdvanced:
                         rgb_pip_y : rgb_pip_y + pip_h,
                         rgb_pip_x : rgb_pip_x + pip_w,
                     ] = rgb_pip
-
-                    # SAM3 分割结果画中画（左上角），如果已有结果
-                    if self.last_overlay_bgr is not None:
-                        sam_pip = cv2.resize(self.last_overlay_bgr, (pip_w, pip_h))
-                        sam_pip_x = margin
-                        sam_pip_y = margin
-                        final_display_image[
-                            sam_pip_y : sam_pip_y + pip_h,
-                            sam_pip_x : sam_pip_x + pip_w,
-                        ] = sam_pip
 
                     # 文字提示
                     cv2.putText(
@@ -1604,15 +1794,6 @@ class RealSenseAlignAdvanced:
                     )
                     cv2.putText(
                         final_display_image,
-                        "Depth",
-                        (depth_pip_x + 5, depth_pip_y + 20),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
-                        (255, 255, 255),
-                        1,
-                    )
-                    cv2.putText(
-                        final_display_image,
                         "RGB",
                         (rgb_pip_x + 5, rgb_pip_y + 20),
                         cv2.FONT_HERSHEY_SIMPLEX,
@@ -1620,113 +1801,15 @@ class RealSenseAlignAdvanced:
                         (255, 255, 255),
                         1,
                     )
-                    if self.last_overlay_bgr is not None:
-                        cv2.putText(
-                            final_display_image,
-                            "SAM3",
-                            (margin + 5, margin + 20),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (255, 255, 255),
-                            1,
-                        )
 
-                    cv2.imshow(self.window_name, final_display_image)
+                    if not self.headless:
+                        cv2.imshow(self.window_name, final_display_image)
 
-                    # ---------- 自动化模式（--auto）状态机 ----------
                     if self.auto_mode:
-                        now = time.monotonic()
-                        sam_ready = (
-                            self.last_masks is not None
-                            and self.last_obj_ids is not None
-                            and self.fx is not None
-                            and self._latest_depth is not None
-                        )
-                        if self._auto_state == 0:
-                            if sam_ready:
-                                print("[Auto] SAM3 已就绪，执行 X（复现位姿）")
-                                self._restore_recorded_pose()
-                                self._auto_state_ts = now
-                                self._auto_state = 1
-                        elif self._auto_state == 1:
-                            if now - self._auto_state_ts >= 2.0:
-                                print("[Auto] 执行 q（夹爪开）")
-                                self._gripper_max()
-                                self._auto_state_ts = now
-                                self._auto_state = 2
-                        elif self._auto_state == 2:
-                            if now - self._auto_state_ts >= 1.0:
-                                self._auto_p_retries = 0
-                                self._auto_state = 3
-                        elif self._auto_state == 3:
-                            found, all_pts, all_cols = self._compute_grasp_from_current_frame(
-                                original_color_image
-                            )
-                            if found:
-                                if (
-                                    self._pcd_pub is not None
-                                    and len(all_pts) > 0
-                                    and len(all_cols) > 0
-                                ):
-                                    pts_cat = np.concatenate(all_pts, axis=0)
-                                    cols_cat = np.concatenate(all_cols, axis=0)
-                                    stamp = self._node.get_clock().now().to_msg()
-                                    msg = make_pointcloud2(
-                                        pts_cat, cols_cat, CAMERA_OPTICAL_FRAME, stamp
-                                    )
-                                    if msg is not None:
-                                        self._pcd_pub.publish(msg)
-                                print("[Auto] p 检测到有效目标，延迟 2s 后执行 g")
-                                self._auto_state_ts = now
-                                self._auto_state = 4
-                            else:
-                                self._auto_p_retries += 1
-                                if self._auto_p_retries >= 10:
-                                    print("[Auto] p 连续 10 次无有效目标，准备回零后退出")
-                                    self._auto_state_ts = now
-                                    self._auto_state = 10
-                        elif self._auto_state == 4:
-                            if now - self._auto_state_ts >= 2.0:
-                                print("[Auto] 执行 g（下发抓取）")
-                                self._do_grasp_move()
-                                self._auto_state_ts = now
-                                self._auto_state = 5
-                        elif self._auto_state == 5:
-                            if now - self._auto_state_ts >= 2.0:
-                                print("[Auto] 执行 e（夹爪合）")
-                                self._gripper_min()
-                                self._auto_state_ts = now
-                                self._auto_state = 6
-                        elif self._auto_state == 6:
-                            if now - self._auto_state_ts >= 1.0:
-                                print("[Auto] 执行 x（复现位姿）")
-                                self._restore_recorded_pose()
-                                self._auto_state_ts = now
-                                self._auto_state = 7
-                        elif self._auto_state == 7:
-                            if now - self._auto_state_ts >= 2.0:
-                                print("[Auto] 执行 s（回零）")
-                                self._move_to_home()
-                                self._auto_state_ts = now
-                                self._auto_state = 8
-                        elif self._auto_state == 8:
-                            if now - self._auto_state_ts >= 2.0:
-                                print("[Auto] 流程结束，退出程序")
-                                self.running = False
-                                break
-                        elif self._auto_state == 10:
-                            # SAM3 连续10次无有效目标，执行回零后退出
-                            if now - self._auto_state_ts >= 0.5:
-                                print("[Auto] 执行 s（回零）")
-                                self._move_to_home()
-                                self._auto_state_ts = now
-                                self._auto_state = 11
-                        elif self._auto_state == 11:
-                            if now - self._auto_state_ts >= 3.0:
-                                print("[Auto] 回零完成，退出程序")
-                                self.running = False
-                                break
-                    key = cv2.waitKey(1)
+                        self._advance_auto(original_color_image)
+                        if not self.running:
+                            break
+                    key = -1 if self.headless else cv2.waitKey(1)
                     if key & 0xFF == 27:  # ESC 退出
                         break
                     key_lower = (key & 0xFF) | 0x20 if key >= 0 else -1  # 小写便于不区分大小写
@@ -1738,6 +1821,11 @@ class RealSenseAlignAdvanced:
                         self._move_to_home()
                     elif key_lower == ord("x"):
                         self._restore_recorded_pose()
+                    elif key_lower == ord("o"):
+                        if self.observation_joints is None:
+                            print("[Robot] 未加载共享观察位姿，请用 --observation shared 启动")
+                        else:
+                            self._move_to_observation()
                     elif key_lower == ord("q"):
                         self._gripper_max()
                     elif key_lower == ord("e"):
@@ -1779,6 +1867,9 @@ class RealSenseAlignAdvanced:
                             new_prompt = ""
                         if new_prompt:
                             self.text_prompt = new_prompt
+                            self.last_snapshot = self.last_masks = self.last_obj_ids = None
+                            self.best_grasp_T = None
+                            self._minimum_capture_time = time.monotonic()
                             # 将新提示传递给 SAM 子进程
                             try:
                                 self.prompt_q.put_nowait(new_prompt)
@@ -1801,8 +1892,11 @@ class RealSenseAlignAdvanced:
             import traceback
 
             traceback.print_exc()
+            raise
         finally:
             self.stop()
+        if self.auto_mode and not self.workflow_completed:
+            raise RuntimeError("自动流程未完成")
 
     def stop(self):
         """停止并释放资源"""
@@ -1812,7 +1906,14 @@ class RealSenseAlignAdvanced:
                 self.pipeline.stop()
         except Exception:
             pass
-        cv2.destroyAllWindows()
+        try:
+            if hasattr(self, "_rs_pipeline") and self._rs_pipeline is not None:
+                self._rs_pipeline.stop()
+                self._rs_pipeline = None
+        except Exception:
+            pass
+        if not self.headless:
+            cv2.destroyAllWindows()
         print("RealSense pipeline stopped, resources released")
 
 if __name__ == "__main__":
@@ -1828,136 +1929,108 @@ if __name__ == "__main__":
     parser.add_argument(
         "--auto",
         action="store_true",
-        help="自动化运行：X→q→p(最多10次)→g→e→x→s 后退出",
+        help="自动化运行：X→q→p(最多10次)→g→e→s 后退出",
     )
     parser.add_argument(
         "--no-camera-launch",
         action="store_true",
         help="不自动拉起 RealSense ROS 节点（已手动启动时使用）",
     )
+    parser.add_argument(
+        "--observation",
+        choices=("recorded", "shared"),
+        default="recorded",
+        help="自动观察位姿：recorded=recorded_j6_pose.json 法兰位姿；"
+             "shared=dog_arm/observation_poses.json 的 grab 关节角（需 execution_ready=true）",
+    )
+    parser.add_argument(
+        "--allow-unvalidated",
+        action="store_true",
+        help="仅交互模式：shared 观察位姿跳过 execution_ready 检查，用于人工逐步实机验证",
+    )
     args = parser.parse_args()
 
-    # RealSense ROS2 节点：程序内拉起，退出时关闭（可用 --no-camera-launch 跳过）
-    camera_proc_ref = [None]  # 用列表以便 signal 回调和 finally 共享
+    camera_proc = node = sam_proc = robot = end_effector = rs_align = None
+    queues = []
+    ros_initialized = False
+    completed = False
 
-    def _camera_exit_handler(signum, frame):
-        stop_camera_launch(camera_proc_ref[0])
-        camera_proc_ref[0] = None
-        sys.exit(128 + (signum if signum < 128 else 0))
+    def handle_signal(signum, frame):
+        raise SystemExit(128 + signum)
 
-    if _ROS_AVAILABLE and not args.no_camera_launch:
-        camera_proc_ref[0] = start_camera_launch()
-        if camera_proc_ref[0] is not None:
-            signal.signal(signal.SIGINT, _camera_exit_handler)
-            signal.signal(signal.SIGTERM, _camera_exit_handler)
-
-    node = None
-    if _ROS_AVAILABLE:
-        rclpy.init(args=None)
-        node = Node("realsense_sam")
-        tf_broadcaster = TransformBroadcaster(node)
-    else:
-        tf_broadcaster = None
-        print("[TF] 未检测到 ROS2，将不发布 TF")
-
-    mp.set_start_method("spawn", force=True)
-    sam_input_q: mp.Queue = mp.Queue(maxsize=2)
-    sam_output_q: mp.Queue = mp.Queue(maxsize=2)
-    prompt_q: mp.Queue = mp.Queue(maxsize=4)
-
-    sam_proc = mp.Process(
-        target=sam_worker,
-        args=(sam_input_q, sam_output_q, prompt_q, args.prompt),
-        daemon=True,
-    )
-    sam_proc.start()
-
-    # 注册atexit处理函数，确保异常退出时也能清理SAM进程
-    def _emergency_cleanup():
-        if sam_proc.is_alive():
-            print("[atexit] 紧急清理SAM进程...")
-            sam_proc.terminate()
-            sam_proc.join(timeout=2.0)
+    old_handlers = {sig: signal.signal(sig, handle_signal)
+                    for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        if not args.prompt.strip():
+            raise ValueError("提示词不能为空")
+        if args.allow_unvalidated and (args.auto or args.observation != "shared"):
+            raise ValueError("--allow-unvalidated 仅用于不带 --auto 的 --observation shared")
+        observation_joints = None
+        if args.observation == "shared":
+            observation_joints = load_shared_grab_observation(
+                require_ready=not args.allow_unvalidated)
+            if args.allow_unvalidated:
+                print("[Robot] 警告：共享观察位姿未经实机验证，仅按 O 键人工逐步执行")
+        elif args.auto:
+            with open(POSE_SAVE_FILE, encoding="utf-8") as pose_file:
+                pose_to_homogeneous_matrix(json.load(pose_file))
+        if _ROS_AVAILABLE:
+            if not args.no_camera_launch:
+                camera_proc = start_camera_launch()
+                if camera_proc is None:
+                    raise RuntimeError("ROS 相机启动失败")
+            rclpy.init(args=None)
+            ros_initialized = True
+            node = Node("realsense_sam")
+            tf_broadcaster = TransformBroadcaster(node)
+        else:
+            tf_broadcaster = None
+            print("[Camera] 使用 pyrealsense2 直连")
+        mp.set_start_method("spawn", force=True)
+        sam_input_q, sam_output_q, prompt_q = (mp.Queue(maxsize=2) for _ in range(3))
+        queues = [sam_input_q, sam_output_q, prompt_q]
+        sam_proc = mp.Process(target=sam_worker,
+                             args=(sam_input_q, sam_output_q, prompt_q, args.prompt),
+                             daemon=True)
+        sam_proc.start()
+        robot, end_effector = init_robot_and_gripper()
+        if args.auto and (robot is None or end_effector is None):
+            raise RuntimeError("机械臂初始化失败")
+        rs_align = RealSenseAlignAdvanced(
+            text_prompt=args.prompt, sam_input_q=sam_input_q,
+            sam_output_q=sam_output_q, prompt_q=prompt_q,
+            robot=robot, end_effector=end_effector, node=node,
+            tf_broadcaster=tf_broadcaster, auto_mode=args.auto,
+            observation_joints=observation_joints)
+        rs_align.sam_proc = sam_proc
+        rs_align.run()
+        completed = rs_align.workflow_completed
+    finally:
+        # Repeated signals must not interrupt the bounded cleanup below.
+        for sig in old_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        safe_shutdown_robot(robot, end_effector, completed=completed)
+        if rs_align is not None:
+            rs_align.stop()
+        stop_camera_launch(camera_proc)
+        if sam_proc is not None and sam_proc.pid is not None:
+            try:
+                sam_input_q.put_nowait(None)
+            except queue.Full:
+                pass
+            sam_proc.join(timeout=3)
+            if sam_proc.is_alive():
+                sam_proc.terminate()
+                sam_proc.join(timeout=3)
             if sam_proc.is_alive():
                 sam_proc.kill()
-                sam_proc.join(timeout=1.0)
-
-    atexit.register(_emergency_cleanup)
-
-    robot, end_effector = init_robot_and_gripper()
-
-    try:
-        rs_align = RealSenseAlignAdvanced(
-            text_prompt=args.prompt,
-            sam_input_q=sam_input_q,
-            sam_output_q=sam_output_q,
-            prompt_q=prompt_q,
-            robot=robot,
-            end_effector=end_effector,
-            node=node,
-            tf_broadcaster=tf_broadcaster,
-            auto_mode=args.auto,
-        )
-        if args.auto:
-            print("[Auto] 自动化流程已启用：等待 SAM3 就绪后执行 X→q→p(最多10次)→g→e→x→s→退出")
-        else:
-            print(
-                "按键: A=主臂零力  D=普通模式+记录位姿  S=回零  X=复现位姿  Q=夹爪开  E=夹爪合  "
-                "p=点云/抓取  t=改提示词  g=下发抓取  Esc=退出"
-            )
-        rs_align.run()
-    finally:
-        # 恢复默认信号处理，防止重复Ctrl+C中断清理
-        import signal
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
-
-        # 1. 停止相机launch
-        stop_camera_launch(camera_proc_ref[0])
-        camera_proc_ref[0] = None
-
-        # 2. 安全关闭机械臂
-        safe_shutdown_robot(robot, end_effector)
-
-        # 3. 销毁ROS节点
+                sam_proc.join(timeout=2)
+        for q in queues:
+            q.cancel_join_thread()
+            q.close()
         if node is not None:
             node.destroy_node()
-        if _ROS_AVAILABLE:
+        if ros_initialized:
             rclpy.shutdown()
-
-        # 4. 发送退出信号给SAM进程
-        try:
-            sam_input_q.put_nowait(None)
-        except queue.Full:
-            pass
-
-        # 5. 清空所有Queue，防止resource_tracker等待
-        for q in [sam_input_q, sam_output_q, prompt_q]:
-            try:
-                while True:
-                    q.get_nowait()
-            except queue.Empty:
-                pass
-
-        # 6. 等待SAM进程退出（延长timeout到15秒，增加重试机制）
-        print("[Cleanup] 等待SAM进程清理...")
-        sam_proc.join(timeout=15.0)
-
-        # 7. 如果仍未退出，强制终止
-        if sam_proc.is_alive():
-            print("[Cleanup] SAM进程未在15秒内退出，强制终止...")
-            sam_proc.terminate()
-            sam_proc.join(timeout=3.0)
-
-            if sam_proc.is_alive():
-                print("[Cleanup] SAM进程仍未退出，使用kill强制结束...")
-                sam_proc.kill()
-                sam_proc.join(timeout=2.0)
-
-        if not sam_proc.is_alive():
-            print("[Cleanup] SAM进程已清理完成")
-        else:
-            print("[Warning] SAM进程清理失败，可能需要手动kill")
-
-        # 取消atexit注册
-        atexit.unregister(_emergency_cleanup)
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)

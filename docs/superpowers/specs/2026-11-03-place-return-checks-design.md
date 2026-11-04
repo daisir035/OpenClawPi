@@ -1,0 +1,7 @@
+# Reuse invariant placement return checks
+
+User approved: retain full approach checks and reuse the exact reverse path, supplementing release/open-gripper changes. Within one collision_check call, cache non-finger arm/table clearance and arm/clutter clearance certificates from successful approach samples. The reverse segments use those exact samples backwards; changed fingers, arm self-contact and the newly placed object remain checked along the entire reverse path. Opening, untwist and home remain fully checked. No reduced point density, obstacle ROI, margin or real motion change. Cache never crosses candidate/observation boundaries. Native MoveJ still does not prove physical trajectory identity.
+
+Alternative: skipping the whole reverse path would miss open-finger or released-object collisions; chosen implementation reuses only invariant results. A keyword disabling reuse retains a full-check reference for parity tests/benchmarks, without a new CLI mode.
+
+Profiling addition: loadURDF costs approximately 0.5s per candidate in the saved scene (9 candidates). Reuse the private PyBullet connection and arm geometry within this planning call using collision_model/ExitStack. Recreate candidate table/object/clutter and remove all candidate bodies in finally; disconnect on all exits. All physics calls explicitly use the owned client. Include model-load time in collision benchmark comparisons.

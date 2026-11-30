@@ -9,8 +9,8 @@ import numpy as np
 from arm_only_observe import CAN_CHANNEL
 from pyAgxArm import AgxArmFactory, create_agx_arm_config
 
-from arm_only_observe import follow_joint_segment
-from arm_only_plan_place import validate_place_plan
+from arm_only_observe import follow_joint_segment, wait_feedback
+from arm_only_plan_client import validate_place_plan
 
 
 def held_object(effector, limits=(.003, .095), *, empty_run=False):
@@ -31,14 +31,8 @@ def held_object(effector, limits=(.003, .095), *, empty_run=False):
 
 
 def open_gripper(effector, width=.06):
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        effector.move_gripper_m(value=width, force=2.0)
-        state = effector.get_gripper_status()
-        if state is not None and state.msg.value >= width - .006:
-            return float(state.msg.value)
-        time.sleep(.1)
-    raise TimeoutError("gripper did not open at release point")
+    effector.move_gripper_m(value=width, force=2.0)
+    return width
 
 
 def main():
@@ -51,11 +45,10 @@ def main():
     validate_place_plan(plan, max_age=600. if args.empty_run else 120.)
     observe = np.asarray(plan["observation_joints_rad"], dtype=float)
     release = np.asarray(plan["release_joints_rad"], dtype=float)
-    preplace = np.asarray(plan["preplace_joints_rad"], dtype=float)
-    if any(q.shape != (6,) or not np.isfinite(q).all() for q in (observe, preplace, release)):
+    if any(q.shape != (6,) or not np.isfinite(q).all() for q in (observe, release)):
         raise ValueError("invalid joint plan")
     if not args.execute:
-        print(json.dumps({"phases": ["verify_grip", "preplace", "release_point", "open", "preplace", "observation", "untwist_j1", "home"],
+        print(json.dumps({"phases": ["verify_grip", "release_point", "open", "observation", "untwist_j1", "home"],
                           "release_deg": np.rad2deg(release).round(2).tolist(),
                           "place_point_base_m": plan["place_point_base_m"]}))
         return
@@ -65,15 +58,13 @@ def main():
     effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
     try:
         robot.connect(start_read_thread=True)
-        time.sleep(.7)
+        wait_feedback(robot, effector)
         if not robot.is_ok() or not effector.is_ok():
             raise RuntimeError("arm or gripper communication unavailable")
         feedback = robot.get_joint_angles()
         if feedback is None or np.max(np.abs(np.asarray(feedback.msg) - observe)) > np.deg2rad(.5):
             raise RuntimeError("arm is not at planned place observation pose")
-        if not all(robot.get_joints_enable_status_list()):
-            if not args.empty_run:
-                raise RuntimeError("placement requires enabled joints")
+        if args.empty_run and not all(robot.get_joints_enable_status_list()):
             for _ in range(100):
                 if robot.enable(joint_index=255):
                     break
@@ -86,23 +77,17 @@ def main():
         limits = (plan.get("grip_min_width_m", .003), plan.get("grip_max_width_m", .095))
         print("initial_grip", held_object(effector, limits, empty_run=args.empty_run), flush=True)
         robot.set_speed_percent(10)
-        print("move preplace", flush=True)
-        follow_joint_segment(robot, observe, preplace, timeout=40)
-        held_object(effector, limits, empty_run=args.empty_run)
         print("move release_point", flush=True)
-        actual = follow_joint_segment(robot, preplace, release, timeout=40)
+        actual = follow_joint_segment(robot, observe, release, timeout=40)
         print("reached release_point", np.rad2deg(actual).round(2).tolist(), flush=True)
         width, force = held_object(effector, limits, empty_run=args.empty_run)
         print("grip_at_release", width, force, flush=True)
-        opening = plan["gripper_open_m"] if args.empty_run else max(plan["gripper_open_m"], width + .015)
-        if opening > .095:
-            raise RuntimeError("object does not leave enough opening margin for release")
+        # Never strand a held object at the release pose over an opening margin.
+        opening = plan["gripper_open_m"] if args.empty_run else min(.095, max(plan["gripper_open_m"], width + .015))
         print("open_at_release", open_gripper(effector, opening), flush=True)
         time.sleep(1.5)
-        print("move retreat", flush=True)
-        follow_joint_segment(robot, release, preplace, timeout=40)
         print("move observation", flush=True)
-        follow_joint_segment(robot, preplace, observe, timeout=40)
+        follow_joint_segment(robot, release, observe, timeout=40)
         print("reached observation", flush=True)
         untwisted = observe.copy()
         untwisted[0] = 0.0

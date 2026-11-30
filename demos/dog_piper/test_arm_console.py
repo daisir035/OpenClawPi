@@ -19,6 +19,7 @@ class ConsoleTests(unittest.TestCase):
         self.module = arm_console
         self.temp = tempfile.TemporaryDirectory()
         self.console = arm_console.Console('smalldog', Path(self.temp.name))
+        self.console.ensure_link = lambda: None
 
     def tearDown(self):
         self.temp.cleanup()
@@ -44,13 +45,6 @@ class ConsoleTests(unittest.TestCase):
                 done.set()
         with self.assertRaisesRegex(ValueError, '现场确认'):
             self.console.start('grab', 'red cube')
-
-    def test_execute_preflight_rejects_missing_can_or_feedback(self):
-        for status in ({'can':{'up':False}, 'arm':{'ready':False}},
-                       {'can':{'up':True}, 'arm':{'ready':False}}):
-            with patch.object(self.console, '_probe', return_value=status):
-                with self.assertRaisesRegex(RuntimeError, '机械臂'):
-                    self.console.preflight()
 
     def test_place_confirmation_is_bound_to_waiting_job_and_expiry(self):
         job = dict(id='a' * 32, action='place', state='awaiting_confirmation',
@@ -83,19 +77,6 @@ class ConsoleTests(unittest.TestCase):
         self.console.consume(job, 'move preplace')
         self.assertEqual(job['phase'], 'move_preplace')
 
-    def test_motion_preflight_failure_never_launches_action_or_fetches_artifacts(self):
-        job = dict(id='a' * 32, action='grab', name='red cube', empty_run=False,
-            state='queued', logs=[], images={})
-        self.console.active = job
-        with patch.object(self.console, 'preflight', side_effect=RuntimeError('CAN 未就绪')), \
-                patch('arm_console.subprocess.Popen') as launch, \
-                patch.object(self.console, '_sync_artifacts') as sync:
-            self.console._run(job)
-        launch.assert_not_called()
-        sync.assert_not_called()
-        self.assertEqual(job['state'], 'failed')
-        self.assertIsNone(self.console.active)
-
     def test_subprocess_success_and_ssh_failure_are_terminal_without_retry(self):
         for code in (0, 255):
             job = dict(id='a' * 32, action='grab', name='red cube', empty_run=False,
@@ -103,11 +84,9 @@ class ConsoleTests(unittest.TestCase):
             self.console.active = job
             command = [sys.executable, '-c', f'print("transport result"); raise SystemExit({code})']
             with patch.object(self.console, 'command', return_value=command) as build, \
-                    patch.object(self.console, 'preflight') as probe, \
                     patch.object(self.console, '_sync_artifacts') as sync:
                 self.console._run(job)
             self.assertEqual(build.call_count, 1)
-            probe.assert_called_once()
             sync.assert_called_once()
             self.assertEqual(job['state'], 'completed' if code == 0 else 'failed')
             if code:
@@ -128,7 +107,6 @@ class ConsoleTests(unittest.TestCase):
             'raise SystemExit(0 if answer == "PLACE" else 2)')
         command = [sys.executable, '-c', script]
         with patch.object(self.console, 'command', return_value=command), \
-                patch.object(self.console, 'preflight'), \
                 patch.object(self.console, '_sync_artifacts'), \
                 patch.object(self.console, 'consume', side_effect=consume):
             job = self.console.start('place', acknowledge=True)

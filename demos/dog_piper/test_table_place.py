@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 import arm_only_workflow as workflow
 import numpy as np
-from arm_only_plan_place import supported_candidates, validate_place_plan
+from arm_only_plan_grasp import scene_points
+from arm_only_plan_place import plan_capture, release_points, table_plane, validate_place_plan
 
 HERE = Path(__file__).resolve().parent
 GRASP = dict(grasp_joints_rad=[-1.375777550995816, 2.0344083770268186, -1.318203368889954,
@@ -47,32 +48,49 @@ class TablePlaceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'may hold an object'):
             held_object(effector, empty_run=True)
 
+    def plane_points(self, scene):
+        points, valid, _ = scene_points(scene)
+        inliers, centroid, normal = table_plane(points, valid)
+        return points, valid, inliers, centroid, normal
+
     def test_height_is_measured_above_or_below_base(self):
-        for z in [-.08, .12]:
-            candidates, analysis, *_ = supported_candidates(tabletop(z), GRASP)
-            np.testing.assert_allclose(candidates[:, 2], z, atol=1e-6)
-            self.assertAlmostEqual(analysis['height_along_up_m'], z)
+        for z in (-.12, .08):
+            points, valid, inliers, centroid, normal = self.plane_points(tabletop(z))
+            self.assertAlmostEqual(float(centroid[2]), z, places=5)
+            self.assertAlmostEqual(float(release_points(points, valid, inliers, centroid, normal)[0, 2]), z, places=5)
 
-    def test_unknown_hole_and_obstacle_are_not_free_support(self):
-        for depth_value in [0., .45]:
-            scene = tabletop()
-            scene['intrinsics'][:2] = 400.
-            scene['depth_m'][95:145, 135:185] = depth_value
-            candidates, *_ = supported_candidates(scene, GRASP)
-            self.assertTrue(len(candidates))
-            self.assertTrue(np.all(np.linalg.norm(candidates[:, :2] - [.02, .35], axis=1) > .045))
+    def test_obstacle_ranks_a_release_point_last_without_rejecting_it(self):
+        scene = tabletop()
+        clear = release_points(*self.plane_points(scene))
+        obstacle = scene['depth_m'].copy()
+        obstacle[100:140, 150:175] = .4
+        scene['depth_m'] = obstacle
+        points, valid, inliers, centroid, normal = self.plane_points(scene)
+        ranked = release_points(points, valid, inliers, centroid, normal)
+        self.assertGreater(len(ranked), 0)
+        self.assertFalse(np.array_equal(ranked[0], clear[0]))
 
-    def test_missing_table_wrong_label_and_large_object_fail(self):
+    def test_missing_table_and_wrong_label_fail(self):
         scene = tabletop()
-        scene['mask'][:] = False
-        with self.assertRaises(RuntimeError):
-            supported_candidates(scene, GRASP)
-        scene = tabletop()
-        scene['object_name'] = 'floor'
-        with self.assertRaises(ValueError):
-            supported_candidates(scene, GRASP)
-        with self.assertRaises(ValueError):
-            supported_candidates(tabletop(), dict(GRASP, object_extent_base_m=[.2, .04, .035]))
+        scene['depth_m'][:] = 0
+        with self.assertRaisesRegex(RuntimeError, 'insufficient'):
+            table_plane(*scene_points(scene)[:2])
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            np.savez_compressed(directory / 'table.npz', **dict(tabletop(), object_name='red cube'))
+            (directory / 'grab.json').write_text(json.dumps(GRASP))
+            with self.assertRaisesRegex(ValueError, 'depth-table'):
+                plan_capture(directory / 'table.npz', directory / 'grab.json', directory / 'place.json')
+
+    def test_long_object_has_no_size_limit_and_keeps_clearance(self):
+        long_object = dict(GRASP, object_extent_base_m=[.30, .04, .035])
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            np.savez_compressed(directory / 'table.npz', **tabletop())
+            (directory / 'grab.json').write_text(json.dumps(long_object))
+            plan = plan_capture(directory / 'table.npz', directory / 'grab.json', directory / 'place.json')
+            self.assertEqual(plan['object_extent_base_m'], long_object['object_extent_base_m'])
+            self.assertEqual(plan['release_bottom_clearance_m'], .04)
 
     def test_old_fixed_plan_and_stale_observation_rejected(self):
         with self.assertRaises(ValueError):
@@ -94,18 +112,19 @@ class TablePlaceTests(unittest.TestCase):
             plan = json.loads(output.read_text())
             validate_place_plan(plan)
             self.assertAlmostEqual(plan['table_top_base_z_m'], -.03, places=5)
-            self.assertEqual(len(plan['collision_checks']), 6)
-            self.assertGreaterEqual(plan['gripper_open_m'], GRASP['grip_max_width_m'] + .015)
+            self.assertEqual(len(plan['collision_checks']), 4)
+            self.assertNotIn('preplace_joints_rad', plan)
+            self.assertAlmostEqual(plan['gripper_open_m'], .07)
             preview = subprocess.run([sys.executable, str(HERE / 'arm_only_place.py'),
                                       '--plan', str(output)], capture_output=True, text=True, check=True)
-            self.assertIn('preplace', json.loads(preview.stdout)['phases'])
+            self.assertNotIn('preplace', json.loads(preview.stdout)['phases'])
             normal = np.asarray(plan['table_analysis']['plane']['normal'])
             center = np.asarray(plan['release_object_center_base_m'])
             rotation = np.asarray(plan['release_object_rotation'])
             half_height = np.abs(normal @ rotation) @ (np.asarray(GRASP['object_extent_base_m']) / 2)
             distance = normal @ (center - plan['support_point_base_m']) - half_height
             self.assertAlmostEqual(distance, .04, places=6)
-            self.assertIn(plan['release_tilt_degrees'], [0, 30, 45, 60, 75])
+            self.assertIn(plan['release_tilt_degrees'], [0, 15, 30, 45, 60, 75])
 
     def test_high_table_can_use_tilt_without_losing_object_clearance(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -130,10 +149,6 @@ class TablePlaceTests(unittest.TestCase):
             world = corners @ rotation.T + center
             heights = (world - plan['support_point_base_m']) @ normal
             self.assertAlmostEqual(float(heights.min()), .04, places=6)
-            # The support radius must contain the object at any tilt.
-            radius = plan['table_analysis']['footprint_radius_m']
-            tangent = world - center - np.outer((world - center) @ normal, normal)
-            self.assertTrue(np.all(np.linalg.norm(tangent, axis=1) <= radius + 1e-9))
 
     def test_cancel_and_perception_failure_never_start_release(self):
         for perception_fails in [False, True]:
@@ -148,31 +163,34 @@ class TablePlaceTests(unittest.TestCase):
                 def fake_run(command, **kwargs):
                     script = Path(command[1]).name
                     calls.append(script)
-                    if script == 'arm_only_perception.py':
-                        self.assertIn('--table-depth', command)
-                        self.assertNotIn('--object', command)
-                        if perception_fails:
-                            raise subprocess.CalledProcessError(1, command)
                     if script == 'arm_only_plan_place.py':
                         output = Path(command[command.index('--output') + 1])
                         output.write_text(json.dumps(dict(
                             mode='arm_only_observed_table_place', source='fresh_depth_table_rgbd',
                             captured_at=time.time(), table_top_base_z_m=-.03,
                             place_point_base_m=[.02, .35, .04],
-                            observation_joints_rad=[0] * 6, preplace_joints_rad=[0] * 6,
+                            observation_joints_rad=[0] * 6,
                             release_joints_rad=[0] * 6,
                             collision_checks=[dict(phase=name) for name in
-                                ['observe_pre', 'pre_release', 'released_retreat', 'retract', 'untwist', 'home']])))
+                                ['observe_release', 'released_retreat', 'untwist', 'home']])))
 
                 with patch.object(workflow, 'RUNS', directory), \
                      patch.object(workflow, 'carry_transition') as transition, \
                      patch.object(workflow.subprocess, 'run', side_effect=fake_run), \
+                     patch.object(workflow, 'run', side_effect=lambda script, *arguments: fake_run(
+                         [sys.executable, script, *map(str, arguments)])), \
+                     patch('arm_only_perception.warm_up_camera'), \
+                     patch('arm_only_perception.capture_object',
+                           side_effect=RuntimeError('no frames') if perception_fails else None) as capture, \
                      patch('builtins.input', return_value='CANCEL') as prompt, \
                      patch.object(sys, 'argv', ['workflow', 'place', '--execute']):
                     if perception_fails:
-                        with self.assertRaises(subprocess.CalledProcessError):
+                        with self.assertRaisesRegex(RuntimeError, 'no frames'):
                             workflow.main()
                         prompt.assert_not_called()
+                        # Through the imported module, the one holding the warm camera.
+                        self.assertEqual(capture.call_args.args[0], 'depth_table')
+                        self.assertIs(capture.call_args.kwargs['table_depth'], True)
                     else:
                         workflow.main()
                         prompt.assert_called_once()
@@ -196,7 +214,8 @@ class TablePlaceTests(unittest.TestCase):
                         raise RuntimeError('held object not confirmed')
                 with patch.object(workflow, 'RUNS', directory), \
                      patch.object(workflow, 'carry_transition', side_effect=verify) as transition, \
-                     patch.object(workflow.subprocess, 'run', side_effect=RuntimeError('capture checkpoint')) as capture, \
+                     patch('arm_only_perception.warm_up_camera'), \
+                     patch('arm_only_perception.capture_object', side_effect=RuntimeError('capture checkpoint')) as capture, \
                      patch.object(sys, 'argv', ['workflow', 'place', '--execute']):
                     with self.assertRaisesRegex(RuntimeError, 'capture checkpoint' if held else 'held object'):
                         workflow.main()

@@ -149,7 +149,7 @@ def main():
     if args.serve:
         from arm_only_perception import load_sam3_processor, segment_named_object
         load_sam3_processor()
-        serve(endpoint, segment_named_object)
+        serve(endpoint, segment_named_object, idle_timeout=float(os.environ.get("DOG_PIPER_SAM3_IDLE_S", 600.)))
     elif args.action == "warmup":
         print(ensure_ready())
     else:

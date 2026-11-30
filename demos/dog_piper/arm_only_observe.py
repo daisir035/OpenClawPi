@@ -18,6 +18,16 @@ HOME = [0.0] * 6
 CAN_CHANNEL = os.environ.get("DOG_PIPER_CAN", "can0")
 
 
+def wait_feedback(robot, effector=None, timeout=1.5):
+    """Return as soon as the read thread has data; callers still validate the values."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (robot.get_joint_angles() is not None and robot.get_flange_pose() is not None
+                and (effector is None or effector.get_gripper_status() is not None)):
+            return
+        time.sleep(.01)
+
+
 def waypoints(current, target):
     current = np.asarray(current, dtype=float)
     target = np.asarray(target, dtype=float)
@@ -42,7 +52,7 @@ def wait_for_joints(robot, target, timeout=30.0):
         feedback = robot.get_joint_angles()
         if feedback is not None:
             actual = np.asarray(feedback.msg, dtype=float)
-            if actual.shape == (6,) and np.isfinite(actual).all() and np.max(np.abs(actual - target)) < np.deg2rad(2):
+            if actual.shape == (6,) and np.isfinite(actual).all() and np.max(np.abs(actual - target)) < np.deg2rad(.5):
                 return actual.tolist()
         time.sleep(0.1)
     feedback = robot.get_joint_angles()

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import runpy
 import subprocess
 import sys
 import time
@@ -12,11 +13,39 @@ from pathlib import Path
 import numpy as np
 from arm_only_observe import CAN_CHANNEL
 
-from arm_only_observe import follow_joint_segment
+from arm_only_observe import follow_joint_segment, wait_feedback
+from arm_only_plan_client import plan as request_plan, validate_place_plan
 
 
 HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
+
+
+def run(script, *arguments):
+    """Run one stage in this process; a new interpreter costs the board seconds."""
+    path = str(HERE / script)
+    previous, sys.argv = sys.argv, [path, *map(str, arguments)]
+    try:
+        runpy.run_path(path, run_name="__main__")
+    except SystemExit as error:
+        if error.code in (None, 0):
+            return
+        if isinstance(error.code, str):
+            print(error.code, file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(error.code if isinstance(error.code, int) else 1, [sys.executable, path]) from None
+    finally:
+        sys.argv = previous
+
+
+def check_services(*, segmentation):
+    """Fail before any motion if the PC or its tunnel is unavailable."""
+    from arm_only_plan_client import ready
+    if os.environ.get("DOG_PIPER_PLAN_URL"):
+        ready()
+    url = os.environ.get("DOG_PIPER_SAM3_URL")
+    if segmentation and url:
+        from arm_only_sam3_remote import RemoteSam3
+        RemoteSam3(url).ready()
 
 
 def carry_transition(start, stages, grip_limits=(.003, .095), *, empty_run=False):
@@ -33,7 +62,7 @@ def carry_transition(start, stages, grip_limits=(.003, .095), *, empty_run=False
 
     try:
         robot.connect(start_read_thread=True)
-        time.sleep(.7)
+        wait_feedback(robot, effector)
         feedback = robot.get_joint_angles()
         if not robot.is_ok() or feedback is None:
             raise RuntimeError("arm feedback unavailable")
@@ -41,9 +70,7 @@ def carry_transition(start, stages, grip_limits=(.003, .095), *, empty_run=False
         start_mismatch = np.max(np.abs(actual_start - start)) > np.deg2rad(.5)
         if start_mismatch and not empty_run:
             raise RuntimeError("arm is not at the expected workflow start pose")
-        if not all(robot.get_joints_enable_status_list()):
-            if not empty_run:
-                raise RuntimeError("carrying transition requires enabled joints; inspect support before enabling")
+        if empty_run and not all(robot.get_joints_enable_status_list()):
             for _ in range(100):
                 if robot.enable(joint_index=255):
                     break
@@ -85,24 +112,21 @@ def main():
     if args.object:
         args.object = args.object.strip()
     if not args.execute:
-        phases = (["home", "raise", "grab_observation", "fresh_RGB_D", "SAM3_named_object", "new_IK_and_collision_checks", "grasp", "lift",
+        phases = (["home", "raise", "grab_observation", "fresh_RGB_D", "SAM3_named_object", "grasp_search", "grasp",
                    "grab_observation", "untwist_j1", "home_holding"] if args.action == "grab" else
                   ["verify_home_and_grip", "raise", "place_observation", "fresh_RGB_D", "depth_support_plane",
-                   "supported_empty_patch", "new_IK_and_collision_checks", "confirm_PLACE", "release", "place_observation",
+                   "release_search", "confirm_PLACE", "release", "place_observation",
                    "untwist_j1", "home"])
         print(json.dumps({"action": args.action, "object": args.object, "phases": phases,
                           "sam3_backend": ("remote" if os.environ.get("DOG_PIPER_SAM3_URL") else "local") if args.action == "grab" else "depth_only",
                           "empty_run": args.empty_run, "hardware_connected": False}, ensure_ascii=False, indent=2))
         return
 
-    def run(script, *arguments):
-        subprocess.run([sys.executable, str(HERE / script), *map(str, arguments)], check=True)
-
     home = np.zeros(6)
-    planning_python = Path(os.environ.get("DOG_PIPER_PLANNER_PYTHON", str(HERE / ".venv/bin/python")))
+    from arm_only_perception import capture_object, warm_up_camera
+    check_services(segmentation=args.action == "grab")
+    warm_up_camera()
     if args.action == "grab":
-        if not planning_python.is_file():
-            raise RuntimeError("grasp planning environment is missing")
         # A new grasp must not begin by opening a gripper that already holds a cube.
         from pyAgxArm import AgxArmFactory, create_agx_arm_config
         robot = AgxArmFactory.create_arm(create_agx_arm_config(
@@ -110,7 +134,7 @@ def main():
         effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
         try:
             robot.connect(start_read_thread=True)
-            time.sleep(.7)
+            wait_feedback(robot, effector)
             state = effector.get_gripper_status()
             if state is None:
                 raise RuntimeError("missing gripper feedback")
@@ -140,14 +164,11 @@ def main():
             raise RuntimeError("previous motion is incomplete; inspect actual pose before retrying placement")
         grasp_path = Path(state["plan"])
         grasp = json.loads(grasp_path.read_text())
-        from arm_only_plan_place import validate_place_plan
         limits = (grasp["grip_min_width_m"], grasp["grip_max_width_m"])
         profile = json.loads((HERE.parents[1] / "skills/dog_arm/observation_poses.json").read_text())
         observe = np.deg2rad(profile["place"]["joint_degrees"])
         raised = observe.copy()
         raised[0] = 0
-        if not planning_python.is_file():
-            raise RuntimeError("placement planning environment is missing")
         transition_options = {"empty_run": True} if args.empty_run else {}
         if args.empty_run:
             print("EMPTY_RUN: no object; rehearsing placement with recorded object geometry", flush=True)
@@ -173,11 +194,10 @@ def main():
         run_dir.mkdir(parents=True, exist_ok=True)
         capture = run_dir / "table_observation.npz"
         place_path = run_dir / "place.json"
-        run("arm_only_perception.py", "--table-depth", "--output", capture)
-        planning_options = ["--empty-run"] if args.empty_run else []
-        subprocess.run([str(planning_python), str(HERE / "arm_only_plan_place.py"),
-                        "--capture", str(capture), "--grasp-plan", str(grasp_path),
-                        "--output", str(place_path), *planning_options], check=True)
+        # Not run(): that would execute a second copy of the module, which cannot
+        # see the warm camera this process already holds open.
+        capture_object("depth_table", capture, table_depth=True)
+        request_plan("place", capture, place_path, grasp_plan=grasp_path, empty_run=args.empty_run)
         place = json.loads(place_path.read_text())
         validate_place_plan(place, max_age=600. if args.empty_run else 120.)
         point = np.round(place["place_point_base_m"], 4).tolist()

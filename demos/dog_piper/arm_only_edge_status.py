@@ -26,12 +26,13 @@ def status():
         return result
     robot = None
     try:
+        from arm_only_observe import wait_feedback
         from pyAgxArm import AgxArmFactory, create_agx_arm_config
         robot = AgxArmFactory.create_arm(create_agx_arm_config(robot='piper', comm='can',
             channel=channel, bitrate=1000000, auto_connect=True))
         effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
         robot.connect(start_read_thread=True)
-        time.sleep(.7)
+        wait_feedback(robot, effector)
         first = robot.get_joint_angles()
         time.sleep(.1)
         joints, flange = robot.get_joint_angles(), robot.get_flange_pose()

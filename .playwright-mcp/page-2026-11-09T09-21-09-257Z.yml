@@ -1,0 +1,174 @@
+- generic [active] [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]:
+      - generic [aria-hidden] [ref=e4]: ⌁
+      - generic [ref=e5]:
+        - heading "PiPER 机械臂控制台" [level=1] [ref=e6]
+        - paragraph [ref=e7]: 抓取 / 放置 / 开关灯
+    - generic [ref=e8]:
+      - generic [ref=e10]: 已连接 offline-ui-test
+      - time
+  - generic "设备状态" [ref=e11]:
+    - generic [ref=e12]:
+      - generic [ref=e13]: 相机
+      - strong [ref=e14]: 离线合成相机 / USB 模拟
+    - generic [ref=e15]:
+      - generic [ref=e16]: 机械臂
+      - strong [ref=e17]: 反馈正常 / 已使能
+    - generic [ref=e18]:
+      - generic [ref=e19]: 识别链路
+      - strong [ref=e20]: 已就绪
+  - main [ref=e21]:
+    - complementary "流程下发" [ref=e22]:
+      - generic [ref=e23]:
+        - heading "下发流程" [level=2] [ref=e24]
+        - generic [ref=e25]: 空闲
+      - generic [ref=e26]: 抓取目标
+      - textbox "抓取目标" [ref=e27]: red cube
+      - paragraph [ref=e28]: 输入英文名称。放置使用已持物体记录，无需输入名称。
+      - generic [ref=e29] [cursor=pointer]:
+        - checkbox "已检查现场与支撑，允许机械臂动作" [ref=e30]
+        - generic [ref=e31]: 已检查现场与支撑，允许机械臂动作
+      - generic [ref=e32]:
+        - heading "抓取流程" [level=3] [ref=e33]
+        - paragraph [ref=e34]: 观察 → 识别 → 本机规划 → 抓取 → 携物回零
+        - button "下发抓取流程" [disabled] [ref=e35]
+        - button "预览抓取动作" [ref=e36] [cursor=pointer]
+      - generic [ref=e37]:
+        - heading "放置流程" [level=3] [ref=e38]
+        - paragraph [ref=e39]: 到观察位 → 本机规划 → 确认 → 桌面上方松爪 → 回零
+        - generic [ref=e40] [cursor=pointer]:
+          - checkbox "空爪放置演练" [ref=e41]
+          - generic [ref=e42]: 空爪放置演练
+        - button "下发放置流程" [disabled] [ref=e43]
+        - button "预览放置动作" [ref=e44] [cursor=pointer]
+      - generic [ref=e45]:
+        - heading "开关灯" [level=3] [ref=e46]
+        - paragraph [ref=e47]: 当前姿态观察 → 定位翘板 → 确认 → 按一次 → 撤回观察位
+        - group "按压区域" [ref=e48]:
+          - generic [ref=e50] [cursor=pointer]:
+            - radio "上半部" [checked] [ref=e51]
+            - text: 上半部
+          - generic [ref=e52] [cursor=pointer]:
+            - radio "下半部" [ref=e53]
+            - text: 下半部
+        - paragraph [ref=e54]: 先让单个翘板完整入镜。实机按压要求末端已标定、空爪闭合；上下不预设亮灭。
+        - button "下发开关按压" [disabled] [ref=e55]
+        - button "识别并预览所选区域" [ref=e56] [cursor=pointer]
+      - generic [ref=e57]:
+        - heading "机械臂维护" [level=3] [ref=e58]
+        - paragraph [ref=e59]: 重置 CAN 和使能不会移动机械臂，回零点会先归正 J1 再回零。三者都不会松爪。
+        - generic [ref=e60]:
+          - button "重置 模拟CAN" [ref=e61] [cursor=pointer]
+          - button "使能机械臂" [disabled] [ref=e62]
+          - button "回零点" [disabled] [ref=e63]
+      - paragraph [ref=e64]: 确认现场条件后，可下发实际动作。
+      - heading "相机与链路诊断" [level=3] [ref=e66]
+      - generic [ref=e67]:
+        - button "SAM3 服务已就绪" [disabled] [ref=e68]
+        - button "单独拍摄并识别" [ref=e69] [cursor=pointer]
+        - button "检查识别链路" [ref=e70] [cursor=pointer]
+        - button "刷新设备状态" [ref=e71] [cursor=pointer]
+      - paragraph [ref=e72]: 诊断不下发机械臂动作。启动服务同时启动本机规划，模型首次加载约需 10 秒。
+      - generic [ref=e73]: 运动中需要停止时，使用现场实体急停。取消仅在等待确认时可用。
+      - generic [ref=e74]:
+        - strong [ref=e75]: 历史数据自动清理
+        - paragraph [ref=e76]: 本机用量尚未返回
+        - paragraph [ref=e77]: 远端用量尚未返回
+        - paragraph [ref=e78]: 优先删除最旧的已结束任务，保护当前任务与抓取记录。
+    - region "动作规划与任务反馈" [ref=e79]:
+      - generic [ref=e80]:
+        - generic [ref=e81]:
+          - heading "机械臂动作规划" [level=2] [ref=e82]
+          - paragraph [ref=e83]: 抓取 · 流程参考
+        - generic [ref=e84]: 流程参考
+      - paragraph [ref=e85]: 目标动作将在本轮现场规划完成后显示。
+      - paragraph [ref=e86]: 当前没有正在执行的流程。
+      - iframe [ref=e87]:
+        - generic [ref=f1e5]:
+          - alert [ref=f1e6]:
+            - generic [ref=f1e7]:
+              - generic [ref=f1e8]: Software WebGL rendering detected
+              - generic [ref=f1e9]: WebGL is running in software mode, not on your GPU. Performance may be degraded. If this is unexpected, check that hardware acceleration is enabled in your browser settings.
+            - button [ref=f1e10] [cursor=pointer]
+          - generic "About Viser" [ref=f1e21] [cursor=pointer]
+          - generic [ref=f1e28]:
+            - generic [ref=f1e29] [cursor=pointer]:
+              - generic [ref=f1e33]: Connected
+              - button [ref=f1e34]
+            - generic [ref=f1e42]:
+              - separator [ref=f1e43]
+              - generic [ref=f1e46]:
+                - textbox [ref=f1e51]: ws://127.0.0.1:18611
+                - generic [ref=f1e52]:
+                  - button "Save Canvas" [ref=f1e53] [cursor=pointer]
+                  - button "Reset View" [ref=f1e61] [cursor=pointer]
+                - generic [ref=f1e69]:
+                  - generic [ref=f1e71]:
+                    - checkbox "Orbit Origin Tool" [ref=f1e73]
+                    - generic [ref=f1e74]: Orbit Origin Tool
+                  - generic [ref=f1e77]:
+                    - checkbox "Dev Settings" [ref=f1e79]
+                    - generic [ref=f1e80]: Dev Settings
+                - separator [ref=f1e82]
+                - generic [ref=f1e83]:
+                  - paragraph [ref=f1e84]: Scene tree
+                  - generic [ref=f1e86]:
+                    - img [ref=f1e91] [cursor=pointer]
+                    - generic [ref=f1e94]: /WorldAxes
+                    - img "Edit props for /WorldAxes" [ref=f1e96] [cursor=pointer]
+      - generic [ref=e88]:
+        - generic [ref=e89]: 拖动旋转 · 滚轮缩放 · 展开三维窗口右侧可控制回放
+        - generic [ref=e90]:
+          - link "新窗口打开 3D" [ref=e91] [cursor=pointer]:
+            - /url: http://127.0.0.1:18611/
+          - button "已存抓取规划" [ref=e92] [cursor=pointer]
+          - button "已存放置规划" [ref=e93] [cursor=pointer]
+          - button "已存开关规划" [ref=e94] [cursor=pointer]
+      - generic [ref=e95]:
+        - generic [ref=e96]:
+          - heading "等待下发流程" [level=2] [ref=e97]
+          - paragraph [ref=e98]: 先预览动作，再根据现场情况选择流程。
+        - generic [ref=e99]: 待命
+      - generic [ref=e100]:
+        - generic [ref=e101]:
+          - strong [ref=e105]: 等待本次相机快照
+          - generic [ref=e106]: 新任务的 RGB、掩码和深度会在这里显示。
+        - generic:
+          - generic: 观测快照
+          - generic: 不是实时视频
+      - generic [ref=e107]:
+        - group "观测类型" [ref=e108]:
+          - button "分割叠加" [ref=e109] [cursor=pointer]
+          - button "RGB" [ref=e110] [cursor=pointer]
+          - button "掩码" [ref=e111] [cursor=pointer]
+          - button "深度" [ref=e112] [cursor=pointer]
+          - button "按压后" [ref=e113] [cursor=pointer]
+        - generic [ref=e114]: 图像与任务绑定
+      - generic [ref=e115]:
+        - generic [ref=e116]:
+          - generic [ref=e117]: 置信度
+          - strong [ref=e118]: —
+        - generic [ref=e119]:
+          - generic [ref=e120]: 掩码像素
+          - strong [ref=e121]: —
+        - generic [ref=e122]:
+          - generic [ref=e123]: 识别总耗时
+          - strong [ref=e124]: —
+        - generic [ref=e125]:
+          - generic [ref=e126]: 当前阶段
+          - strong [ref=e127]: 待命
+      - generic [ref=e128]:
+        - heading "最近任务" [level=3] [ref=e129]
+        - generic [ref=e130]: 保留日志与观测文件
+      - paragraph [ref=e132]: 还没有下发任务。
+    - complementary "任务日志" [ref=e133]:
+      - generic [ref=e134]:
+        - heading "任务日志" [level=2] [ref=e135]
+        - button "复制日志" [ref=e136] [cursor=pointer]
+      - generic [ref=e137]:
+        - generic [ref=e138]: 等待任务
+        - generic [ref=e139]: 0 条
+      - log [ref=e140]:
+        - generic [ref=e141]: 识别结果、阶段信息和错误将持续回传。
+      - generic [ref=e142]: 页面关闭不会自动取消板端任务

@@ -30,7 +30,7 @@ sudo ip link set can1 up type can bitrate 1000000
 ip -details -statistics link show can1
 ```
 
-这只启用 CAN，不使能机械臂。接口 UP 不等于机械臂已在线；无关节/法兰/夹爪反馈时应检查电源、CAN 接线和终端电阻，不能跳过反馈检查。
+本机网页 GUI 的“重置 CAN”按钮做同样的事（经 `sudo -n` 先 down 再 up），作用于 `DOG_PIPER_CAN`，不会碰板载 `can0`。这只启用 CAN，不使能机械臂。接口 UP 不等于机械臂已在线；无关节/法兰/夹爪反馈时应检查电源、CAN 接线和终端电阻，不能跳过反馈检查。
 
 手眼标定仍唯一来自 `skills/grab_skill/sam3/realsense-sam.py` 的 `J6_TO_CAMERA` 常量。
 深度放置通过轻量变换模块读取该常量，不导入 Open3D、Torch 或 SAM3。

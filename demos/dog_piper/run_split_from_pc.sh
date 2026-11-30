@@ -10,12 +10,16 @@ case "$ACTION" in
     exec "$GPU_PYTHON" "$ROOT_DIR/demos/dog_piper/arm_console.py" --host "$TARGET"
     ;;
   serve)
-    exec "$GPU_PYTHON" "$ROOT_DIR/demos/dog_piper/arm_only_sam3_remote.py" serve
+    # Planning needs PyBullet (demo venv), SAM3 needs the GPU env; stop them together.
+    "$ROOT_DIR/demos/dog_piper/.venv/bin/python" "$ROOT_DIR/demos/dog_piper/arm_only_plan_server.py" &
+    PLANNER=$!
+    trap 'kill "$PLANNER" 2>/dev/null || true' EXIT
+    "$GPU_PYTHON" "$ROOT_DIR/demos/dog_piper/arm_only_sam3_remote.py" serve
     ;;
   tunnel)
     exec ssh -NT -o BatchMode=yes -o ConnectTimeout=6 -o ExitOnForwardFailure=yes \
       -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
-      -R 127.0.0.1:8603:127.0.0.1:8603 "$TARGET"
+      -R 127.0.0.1:8603:127.0.0.1:8603 -R 127.0.0.1:8604:127.0.0.1:8604 "$TARGET"
     ;;
   check)
     exec ssh -o BatchMode=yes -o ConnectTimeout=6 "$TARGET" \
@@ -26,7 +30,7 @@ case "$ACTION" in
     # Back up replaced code; preserve remote calibration, poses, assets and runs.
     rsync -av --backup --suffix=".before-split-$(date +%Y%m%d_%H%M%S)" --relative \
       -e 'ssh -o BatchMode=yes -o ConnectTimeout=6' \
-      "$ROOT_DIR/./demos/dog_piper/arm_only_"{observe,camera,perception,timing,sam3_remote,grab,plan_grasp,plan_place,place,workflow}.py \
+      "$ROOT_DIR/./demos/dog_piper/arm_only_"{observe,camera,perception,timing,sam3_remote,grab,plan_core,plan_client,plan_grasp,plan_place,place,workflow,maintain}.py \
       "$ROOT_DIR/./demos/dog_piper/demo.py" \
       "$ROOT_DIR/./demos/dog_piper/arm_only_"{events,edge_status,retention}.py \
       "$ROOT_DIR/./demos/dog_piper/run_"{on_smalldog,split_on_smalldog}.sh \

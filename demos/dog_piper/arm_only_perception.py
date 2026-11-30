@@ -1,17 +1,23 @@
 """Read-only RGB-D capture: named SAM3 grasp or depth-only table placement."""
 
 import argparse
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from arm_only_observe import CAN_CHANNEL
+from arm_only_observe import CAN_CHANNEL, wait_feedback
 from arm_only_timing import Timings
 
 ROOT = Path(__file__).resolve().parents[2]
+SETTLE_S = .25
+START_ATTEMPTS, FIRST_FRAME_MS = 4, 2500
+WARM_WAIT_S = 20.
 
 
 def validate_name(name):
@@ -106,7 +112,7 @@ def read_arm():
         robot="piper", comm="can", channel=CAN_CHANNEL, bitrate=1000000, auto_connect=True))
     try:
         robot.connect(start_read_thread=True)
-        time.sleep(.7)
+        wait_feedback(robot)
         joints, flange = robot.get_joint_angles(), robot.get_flange_pose()
         if not robot.is_ok() or joints is None or flange is None:
             raise RuntimeError("missing arm feedback for camera transform")
@@ -141,22 +147,127 @@ def segment_named_object(rgb, name):
     return select_detection(state["masks"].cpu().numpy(), state["scores"].cpu().numpy())
 
 
-def capture_rgbd():
-    """Capture a synchronized USB3 RGB-D snapshot without touching CAN."""
+def open_pipeline():
     import pyrealsense2 as rs
 
     pipeline, config = rs.pipeline(), rs.config()
     config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
     config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-    started = False
+    return pipeline, pipeline.start(config).get_device()
+
+
+def start_streaming(attempts=START_ATTEMPTS):
+    """Open the camera and prove it delivers frames.
+
+    A start occasionally delivers nothing until the stream is stopped and started
+    again. Every failed attempt stops its pipeline: an open one holds the device
+    and turns the next attempt into "Device or resource busy".
+    """
+    error = None
+    for attempt in range(1, attempts + 1):
+        pipeline = None
+        try:
+            pipeline, device = open_pipeline()
+            pipeline.wait_for_frames(timeout_ms=FIRST_FRAME_MS)
+            break
+        except RuntimeError as failure:
+            error = failure
+            print(f"RealSense start {attempt}/{attempts} failed: {failure}", flush=True)
+            if pipeline is not None:
+                try:
+                    pipeline.stop()
+                except RuntimeError:
+                    pass  # It never reached streaming; the device is free either way.
+            time.sleep(.3)
+    else:
+        raise RuntimeError(f"RealSense delivered no frames after {attempts} starts; "
+                           f"check its USB 3 cable and hub: {error}")
+    if device.get_info(rs_usb_descriptor()).startswith("2"):
+        pipeline.stop()
+        raise RuntimeError("RealSense is on USB 2; connect it to USB 3 before grabbing")
+    return pipeline, device
+
+
+def rs_usb_descriptor():
+    import pyrealsense2 as rs
+    return rs.camera_info.usb_type_descriptor
+
+
+stopping = []
+
+
+def stop_in_background(pipeline):
+    """Stopping takes up to a second and nothing waits on it, except process exit."""
+    thread = threading.Thread(target=pipeline.stop, daemon=True)
+    stopping.append(thread)
+    thread.start()
+
+
+class WarmCamera:
+    """Open the camera while the arm travels, so it is exposed and in sync on arrival."""
+
+    def __init__(self):
+        self.pipeline = self.device = self.error = None
+        self.done = threading.Event()
+        threading.Thread(target=self._open, daemon=True).start()
+
+    def _open(self):
+        try:
+            self.pipeline, self.device = start_streaming()
+        except Exception as error:
+            self.error = error
+            print(f"RealSense warm-up failed, retrying when needed: {error}", flush=True)
+        finally:
+            self.done.set()
+
+    def take(self):
+        # Starting a second pipeline beside a slow first one would only collide.
+        if not self.done.wait(WARM_WAIT_S):
+            raise RuntimeError("RealSense warm-up did not finish")
+        return None if self.error is not None else (self.pipeline, self.device)
+
+
+warm_camera = None
+
+
+@atexit.register
+def release_camera():
+    """A process that dies streaming can leave the next start with no frames."""
+    global warm_camera
+    warm, warm_camera = warm_camera, None
     try:
-        profile = pipeline.start(config)
-        started = True
-        device = profile.get_device()
-        if device.get_info(rs.camera_info.usb_type_descriptor).startswith("2"):
-            raise RuntimeError("RealSense is on USB 2; connect it to USB 3 before grabbing")
+        if warm is not None and warm.take() is not None:
+            warm.pipeline.stop()
+    except RuntimeError:
+        pass
+    for thread in stopping:
+        thread.join(2.)
+
+
+def warm_up_camera():
+    global warm_camera
+    warm_camera = WarmCamera()
+
+
+def capture_rgbd():
+    """Capture a synchronized USB3 RGB-D snapshot without touching CAN."""
+    import pyrealsense2 as rs
+
+    global warm_camera
+    warm, warm_camera = warm_camera, None
+    opened = None if warm is None else warm.take()
+    pipeline = None
+    try:
+        if opened is None:
+            pipeline, device = start_streaming()
+            sync_options = {}
+        else:
+            pipeline, device = opened
+            # A cold start's seconds of waiting used to let the mount settle.
+            time.sleep(SETTLE_S)
+            sync_options = dict(warmup=4, consecutive=2)
         align = rs.align(rs.stream.color)
-        color, depth, sync = wait_for_synced_rgbd(pipeline, align)
+        color, depth, sync = wait_for_synced_rgbd(pipeline, align, **sync_options)
         print(f"RGB-D ready: delta={sync['delta_ms']:.3f}ms, domain={sync['timestamp_domain']}, rejected={sync['rejected_pairs']}", flush=True)
         rgb = np.asanyarray(color.get_data())[:, :, ::-1].copy()
         depth_m = np.asanyarray(depth.get_data()).astype(np.float32) * device.first_depth_sensor().get_depth_scale()
@@ -164,8 +275,11 @@ def capture_rgbd():
         return dict(rgb=rgb, depth_m=depth_m,
             intrinsics=np.array([intr.fx, intr.fy, intr.ppx, intr.ppy]), captured_at=time.time()), sync
     finally:
-        if started:
-            pipeline.stop()
+        if pipeline is not None:
+            if opened is None:
+                pipeline.stop()
+            else:
+                stop_in_background(pipeline)
 
 
 def capture_object(name, output, *, table_depth=False):
@@ -205,24 +319,33 @@ def capture_object(name, output, *, table_depth=False):
     # Preserve calibration and raw depth even when segmentation fails. A raw
     # observation has no mask and cannot be consumed as a valid motion plan.
     raw = output.with_name(output.stem + "_raw.npz")
-    with timing.stage("save_raw"):
-        Image.fromarray(rgb).save(output.with_suffix(".png"))
+    def save_raw():
+        started = time.perf_counter()
+        Image.fromarray(rgb).save(output.with_suffix(".png"), compress_level=1)
         np.savez_compressed(raw, rgb=rgb,
             depth_m=depth_m, intrinsics=intrinsics,
             T_camera=transform, joints_rad=after, captured_at=captured_at, object_name=name)
-    if table_depth:
-        mask = np.isfinite(depth_m) & (depth_m > .05) & (depth_m < 1.5)
-        score = 0.0  # Not a semantic confidence; support is fitted by the planner.
-    else:
-        with timing.stage("sam3_segment"):
-            if remote is not None:
-                mask, score = remote.segment(rgb, name)
-                print(f"SAM3 remote: {remote.metrics}", flush=True)
-            else:
-                from arm_only_sam3 import segment
-                mask, score = segment(raw, name, socket_path=endpoint)
-        if mask.shape != depth_m.shape:
-            raise RuntimeError("SAM3 mask does not match the captured RGB-D shape")
+        timing.add("save_raw", time.perf_counter() - started)
+
+    # Writing compressed files takes as long as segmentation; do both at once.
+    # Leaving this block waits for the write, including when segmentation fails.
+    with ThreadPoolExecutor(1) as writer:
+        saved = writer.submit(save_raw)
+        if table_depth:
+            mask = np.isfinite(depth_m) & (depth_m > .05) & (depth_m < 1.5)
+            score = 0.0  # Not a semantic confidence; support is fitted by the planner.
+        else:
+            with timing.stage("sam3_segment"):
+                if remote is not None:
+                    mask, score = remote.segment(rgb, name)
+                    print(f"SAM3 remote: {remote.metrics}", flush=True)
+                else:
+                    saved.result()  # The local worker reads the raw file.
+                    from arm_only_sam3 import segment
+                    mask, score = segment(raw, name, socket_path=endpoint)
+    saved.result()
+    if mask.shape != depth_m.shape:
+        raise RuntimeError("SAM3 mask does not match the captured RGB-D shape")
     with timing.stage("save_observation"):
         np.savez_compressed(output, rgb=rgb, depth_m=depth_m, mask=mask,
             intrinsics=intrinsics, T_camera=transform,

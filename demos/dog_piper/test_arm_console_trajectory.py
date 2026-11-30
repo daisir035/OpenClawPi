@@ -14,12 +14,10 @@ def plan(action):
         observation_joints_rad=[-.5, .6, -.7, 0, .8, 0], gripper_open_m=.07,
         object_extent_base_m=[.03]*3, table_top_base_z_m=.1)
     if action == 'grab':
-        result.update(pregrasp_joints_rad=[-.4, .7, -.8, 0, .9, 0],
-            grasp_joints_rad=[-.4, .8, -.9, 0, 1., 0], expected_width_m=.03,
+        result.update(grasp_joints_rad=[-.4, .8, -.9, 0, 1., 0], expected_width_m=.03,
             object_top_base_m=[.1, -.3, .13])
     else:
-        result.update(preplace_joints_rad=[.4, .7, -.8, 0, .9, 0],
-            release_joints_rad=[.4, .8, -.9, 0, 1., 0],
+        result.update(release_joints_rad=[.4, .8, -.9, 0, 1., 0],
             release_object_center_base_m=[.1, .3, .17], place_point_base_m=[.1,.3,.2],
             support_point_base_m=[.1,.3,.1], release_object_rotation=[[1,0,0],[0,1,0],[0,0,1]])
     return result
@@ -34,12 +32,13 @@ class TrajectoryTests(unittest.TestCase):
         self.assertEqual(view['source'], 'workflow')
         self.assertFalse(view['execution_ready'])
 
-    def test_grab_plan_opens_closes_lifts_and_returns_via_observation(self):
+    def test_grab_plan_opens_closes_and_returns_directly_to_observation(self):
         data = build_trajectory('grab', PROFILE, plan('grab'), source='historical')
         frames = {s['phase']:s for s in data['keyframes']}
+        self.assertNotIn('pregrasp', frames)
         self.assertEqual(frames['grasp']['joints_rad'], plan('grab')['grasp_joints_rad'])
         self.assertLess(frames['close']['gripper_m'], frames['grasp']['gripper_m'])
-        self.assertTrue(frames['lift']['carrying'])
+        self.assertTrue(frames['retract']['carrying'])
         self.assertEqual(data['keyframes'][-1]['joints_rad'], [0]*6)
         self.assertEqual(data['source'], 'historical')
 

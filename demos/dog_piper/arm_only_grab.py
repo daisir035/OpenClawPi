@@ -2,9 +2,6 @@
 
 import argparse
 import json
-import os
-import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -13,8 +10,9 @@ import numpy as np
 from arm_only_observe import CAN_CHANNEL
 from pyAgxArm import AgxArmFactory, create_agx_arm_config
 
-from arm_only_observe import follow_joint_segment
-from arm_only_perception import validate_name
+from arm_only_observe import follow_joint_segment, wait_feedback
+from arm_only_perception import capture_object, validate_name
+from arm_only_plan_client import plan as request_plan
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,15 +22,10 @@ RUNS = HERE / "runs"
 
 def fresh_plan(object_name, run_dir):
     object_name = validate_name(object_name)
-    planner_python = Path(os.environ.get("DOG_PIPER_PLANNER_PYTHON", str(HERE / ".venv/bin/python")))
-    if not planner_python.is_file():
-        raise RuntimeError(f"planning environment missing: {planner_python}")
     run_dir.mkdir(parents=True, exist_ok=True)
     capture, plan = run_dir / "observation.npz", run_dir / "grab.json"
-    subprocess.run([sys.executable, str(HERE / "arm_only_perception.py"),
-                    "--object", object_name, "--output", str(capture)], check=True)
-    subprocess.run([str(planner_python), str(HERE / "arm_only_plan_grasp.py"),
-                    "--capture", str(capture), "--output", str(plan)], check=True)
+    capture_object(object_name, capture)
+    request_plan("grasp", capture, plan)
     return plan
 
 
@@ -57,14 +50,7 @@ def gripper_width(effector):
 def wait_open(effector, width=.06):
     if not np.isfinite(width) or not .01 <= width <= .095:
         raise ValueError("invalid gripper opening")
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        effector.move_gripper_m(value=width, force=2.0)
-        actual, _ = gripper_width(effector)
-        if actual >= width - .006:
-            return
-        time.sleep(.1)
-    raise TimeoutError("gripper did not open")
+    effector.move_gripper_m(value=width, force=2.0)
 
 
 def close_on_object(effector, plan):
@@ -106,7 +92,7 @@ def main():
         args.object = validate_name(args.object)
     if not args.execute:
         print(json.dumps({"object": args.object, "phases": ["fresh_RGB_D", "SAM3_named_object", "new_IK_and_collision_checks",
-                          "open", "pregrasp", "grasp", "close", "lift", "retract"], "hardware_connected": False}))
+                          "open", "grasp", "close", "retract"], "hardware_connected": False}))
         return
     if not args.resume_after_close:
         run_dir = args.run_dir or RUNS / (time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
@@ -115,7 +101,7 @@ def main():
     if not args.resume_after_close:
         validate_fresh_plan(plan, args.object)
     targets = {name: np.asarray(plan[f"{name}_joints_rad"], dtype=float)
-               for name in ("observation", "pregrasp", "grasp")}
+               for name in ("observation", "grasp")}
     if any(q.shape != (6,) or not np.isfinite(q).all() for q in targets.values()):
         raise ValueError("invalid joint plan")
     robot = AgxArmFactory.create_arm(create_agx_arm_config(
@@ -123,11 +109,9 @@ def main():
     effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
     try:
         robot.connect(start_read_thread=True)
-        time.sleep(.7)
+        wait_feedback(robot, effector)
         if not robot.is_ok() or not effector.is_ok():
             raise RuntimeError("arm or gripper communication unavailable")
-        if not all(robot.get_joints_enable_status_list()):
-            raise RuntimeError("arm must be enabled and held at the observation pose before grasp execution")
         joints = robot.get_joint_angles()
         flange = robot.get_flange_pose()
         if joints is None or flange is None:
@@ -149,21 +133,13 @@ def main():
             validate_fresh_plan(plan, args.object)
             wait_open(effector, plan["gripper_open_m"])
             print("gripper_open", gripper_width(effector), flush=True)
-            for name in ("pregrasp", "grasp"):
-                print("move", name, flush=True)
-                start = targets["observation"] if name == "pregrasp" else targets["pregrasp"]
-                actual = follow_joint_segment(robot, start, targets[name], timeout=40)
-                print("reached", name, np.rad2deg(actual).round(2).tolist(), flush=True)
+            print("move grasp", flush=True)
+            actual = follow_joint_segment(robot, targets["observation"], targets["grasp"], timeout=40)
+            print("reached grasp", np.rad2deg(actual).round(2).tolist(), flush=True)
             width, force = close_on_object(effector, plan)
             print("grip_feedback", width, force, flush=True)
-        print("move lift", flush=True)
-        follow_joint_segment(robot, targets["grasp"], targets["pregrasp"], timeout=40)
-        width, force = gripper_width(effector)
-        print("lift_grip_feedback", width, force, flush=True)
-        if not (plan["grip_min_width_m"] < width < plan["grip_max_width_m"] and abs(force) >= .2):
-            raise RuntimeError("object retention lost after lift")
         print("move retract", flush=True)
-        follow_joint_segment(robot, targets["pregrasp"], targets["observation"], timeout=40)
+        follow_joint_segment(robot, targets["grasp"], targets["observation"], timeout=40)
         width, force = gripper_width(effector)
         if not (plan["grip_min_width_m"] < width < plan["grip_max_width_m"] and abs(force) >= .2):
             raise RuntimeError("object retention lost during retraction")
@@ -175,8 +151,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except subprocess.CalledProcessError as error:
-        print(f"Grasp stopped: {Path(error.cmd[1]).name} failed; no later grasp stages executed.", file=sys.stderr)
-        raise SystemExit(error.returncode if error.returncode > 0 else 1) from None
+    main()

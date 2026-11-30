@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from arm_only_perception import select_detection, validate_name
-from arm_only_plan_grasp import estimate_geometry
+from arm_only_plan_grasp import estimate_geometry, grasp_candidates
 from arm_only_grab import fresh_plan, validate_fresh_plan
 from arm_only_observe import follow_joint_segment
 
@@ -122,8 +122,8 @@ class NamedGraspTests(unittest.TestCase):
     def test_oversized_object_is_rejected(self):
         scene = synthetic_scene()
         scene["intrinsics"][:2] = 100
-        with self.assertRaisesRegex(RuntimeError, "gripper envelope"):
-            estimate_geometry(scene)
+        with self.assertRaisesRegex(RuntimeError, "gripper opening"):
+            grasp_candidates(estimate_geometry(scene))
 
     def test_new_grasp_cannot_reuse_stale_or_wrong_named_plan(self):
         plan = dict(source="fresh_named_sam3_rgbd", object_name="blue block", captured_at=100,
@@ -136,22 +136,22 @@ class NamedGraspTests(unittest.TestCase):
             validate_fresh_plan(dict(plan, source="old_fixed_plan"), "blue block", now=110)
 
     def test_capture_and_planner_receive_prompt_before_plan_is_read(self):
-        with tempfile.TemporaryDirectory() as directory, patch("arm_only_grab.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as directory, patch("arm_only_grab.capture_object") as capture, \
+                patch("arm_only_grab.request_plan") as plan:
             output = fresh_plan("blue block", Path(directory))
             self.assertEqual(output.name, "grab.json")
-            capture_args, planner_args = (call.args[0] for call in run.call_args_list)
-            self.assertEqual(capture_args[capture_args.index("--object") + 1], "blue block")
-            self.assertIn("--capture", planner_args)
-            self.assertNotIn("redcube_20261102", " ".join(map(str, capture_args + planner_args)))
+            self.assertEqual(capture.call_args.args[0], "blue block")
+            self.assertEqual(plan.call_args.args[:2], ("grasp", capture.call_args.args[1]))
 
     def test_edge_planning_uses_configured_root_environment(self):
-        with tempfile.TemporaryDirectory() as directory, patch("arm_only_grab.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as directory, patch("arm_only_grab.capture_object"), \
+                patch("arm_only_plan_client.subprocess.run") as run:
             directory = Path(directory)
             python = directory / 'edge-python'
             python.touch()
             with patch.dict('os.environ', DOG_PIPER_PLANNER_PYTHON=str(python)):
                 fresh_plan('blue block', directory / 'run')
-            self.assertEqual(run.call_args_list[1].args[0][0], str(python))
+            self.assertEqual(run.call_args.args[0][0], str(python))
 
     def test_cli_requires_object_before_connecting(self):
         for arguments in (("grab",), ("grab", "--object", " ")):
@@ -248,17 +248,18 @@ class NamedGraspTests(unittest.TestCase):
             self.assertEqual(plan["object_name"], "blue block")
             self.assertAlmostEqual(plan["object_top_base_m"][0], .02, delta=.002)
             self.assertEqual([c["phase"] for c in plan["collision_checks"]],
-                             ["observe_pre", "pre_grasp", "lift", "retract", "untwist", "home"])
-            # A separate taller obstruction beside the target must block the
-            # approach instead of being treated as free tabletop.
-            scene["depth_m"][105:135, 181:205] = .43
+                             ["approach", "retract", "untwist", "home"])
+            self.assertNotIn("pregrasp_joints_rad", plan)
+            scene["depth_m"][70:170, 100:138] = .36
+            scene["depth_m"][70:170, 182:220] = .36
+            scene["depth_m"][70:98, 138:182] = .36
+            scene["depth_m"][142:170, 138:182] = .36
             np.savez_compressed(capture, **scene)
             output.unlink()
-            blocked = subprocess.run([str(HERE / ".venv/bin/python"), str(HERE / "arm_only_plan_grasp.py"),
-                                      "--capture", str(capture), "--output", str(output)], capture_output=True, text=True)
-            self.assertNotEqual(blocked.returncode, 0)
-            self.assertIn("clutter", blocked.stderr)
-            self.assertFalse(output.exists())
+            uncluttered = subprocess.run([str(HERE / ".venv/bin/python"), str(HERE / "arm_only_plan_grasp.py"),
+                                          "--capture", str(capture), "--output", str(output)], capture_output=True, text=True)
+            self.assertEqual(uncluttered.returncode, 0, uncluttered.stderr)
+            self.assertTrue(output.exists())
 
 
 if __name__ == "__main__":

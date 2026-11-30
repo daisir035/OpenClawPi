@@ -7,8 +7,10 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -19,10 +21,14 @@ from urllib.parse import urlsplit
 HERE = Path(__file__).resolve().parent
 REMOTE_ROOT = '/home/sunrise/OpenClawPi/demos/dog_piper'
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
-ACTIONS = {'status', 'check', 'camera', 'grab_preview', 'place_preview', 'grab', 'place'}
+MAINTENANCE = {'enable':'enable', 'can_reset':'can-reset', 'home':'home'}
+ACTIONS = {'status', 'check', 'camera', 'grab_preview', 'place_preview', 'grab', 'place', *MAINTENANCE}
 MOTION = {'grab', 'place'}
+REQUIRES_ACK = MOTION | {'enable', 'home'}
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
+TUNNELS = [(8603, 'sam3'), (8604, 'planner')]
+SERVICE_IDLE_S = 8 * 3600
 
 
 class Console:
@@ -37,6 +43,9 @@ class Console:
         self.viewer_port = 8611
         self.visualization = None
         self.storage, self.remote_storage, self.remote_protected = None, None, None
+        self.link, self.services = None, {}
+        # Name resolution alone can stall a new connection for five seconds.
+        self.control_path = f'/tmp/openclawpi-ssh-{os.getuid()}-{re.sub("[^A-Za-z0-9]", "_", host)}'
         for path in sorted(self.runs.glob('*/job.json'), key=lambda p: p.stat().st_mtime)[-20:]:
             try:
                 job = json.loads(path.read_text())
@@ -45,6 +54,72 @@ class Console:
                 self.jobs.append(job)
             except (OSError, ValueError, KeyError):
                 continue
+
+    @property
+    def ssh(self):
+        return [*SSH, '-o', 'ControlMaster=no', '-o', f'ControlPath={self.control_path}']
+
+    def ensure_link(self):
+        """One long-lived connection that also carries the service tunnels.
+
+        Every client falls back to its own connection if this one is down.
+        Its stdio must stay detached: a master holding a job's pipe never lets it end.
+        """
+        with self.lock:
+            if self.link is not None and self.link.poll() is None:
+                return
+            forwards = [option for port, _ in TUNNELS for option in ('-R', f'127.0.0.1:{port}:127.0.0.1:{port}')]
+            Path(self.control_path).unlink(missing_ok=True)
+            self.link = subprocess.Popen([*SSH, '-M', '-N', '-o', 'ExitOnForwardFailure=no', '-o', 'ControlMaster=yes',
+                '-o', f'ControlPath={self.control_path}', *forwards, self.host], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline and self.link.poll() is None and not Path(self.control_path).exists():
+            time.sleep(.05)
+
+    def close_link(self):
+        if self.link is not None and self.link.poll() is None:
+            self.link.terminate()
+
+    @staticmethod
+    def listening(port):
+        with socket.socket() as probe:
+            probe.settimeout(.05)
+            return probe.connect_ex(('127.0.0.1', port)) == 0
+
+    def start_services(self):
+        """Start whatever is not already serving; loading continues in the background."""
+        commands = dict(sam3=[sys.executable, str(HERE / 'arm_only_sam3_remote.py'), 'serve'],
+                        planner=[str(HERE / '.venv/bin/python'), str(HERE / 'arm_only_plan_server.py')])
+        directory = self.runs / 'services'
+        directory.mkdir(parents=True, exist_ok=True)
+        self.ensure_link()
+        with self.lock:
+            for port, name in TUNNELS:
+                current = self.services.get(name)
+                if self.listening(port) or (current is not None and current.poll() is None):
+                    continue
+                with open(directory / f'{name}.log', 'wb') as log:
+                    self.services[name] = subprocess.Popen(commands[name], stdin=subprocess.DEVNULL, stdout=log,
+                        stderr=subprocess.STDOUT, start_new_session=True, cwd=HERE,
+                        env=dict(os.environ, DOG_PIPER_SAM3_IDLE_S=str(SERVICE_IDLE_S)))
+
+    def service_state(self):
+        state = {}
+        for port, name in TUNNELS:
+            process = self.services.get(name)
+            if self.listening(port):
+                state[name] = 'running'
+            elif process is None:
+                state[name] = 'stopped'
+            elif process.poll() is None:
+                state[name] = 'starting'
+            else:
+                log = self.runs / 'services' / f'{name}.log'
+                tail = log.read_text(errors='replace').strip().splitlines()[-1:] if log.is_file() else []
+                state[name] = 'failed'
+                state[name + '_error'] = tail[0][-300:] if tail else '服务已退出'
+        return state
 
     def maintain_history(self, *, reserve=False):
         from arm_only_retention import collect, LOCAL_BYTES, RESERVE_BYTES, MAX_JOBS
@@ -107,6 +182,8 @@ class Console:
         arguments = [f'{REMOTE_ROOT}/run_split_on_smalldog.sh']
         if action in {'status', 'check'}:
             arguments += [action]
+        elif action in MAINTENANCE:
+            arguments += [MAINTENANCE[action]]
         elif action == 'camera':
             arguments += ['camera', '--object', name.strip(), '--output', f'{run}/observation.npz']
         else:
@@ -117,7 +194,7 @@ class Console:
                 arguments += ['--empty-run']
             if action in MOTION:
                 arguments += ['--execute', '--run-dir', run]
-        return SSH + [self.host, shlex.join(['env', 'PYTHONUNBUFFERED=1', 'DOG_PIPER_GUI=1',
+        return self.ssh + [self.host, shlex.join(['env', 'PYTHONUNBUFFERED=1', 'DOG_PIPER_GUI=1',
             f'DOG_PIPER_GUI_JOB_ID={job_id}', *arguments])]
 
     def persist(self, job):
@@ -139,7 +216,7 @@ class Console:
             raise ValueError('演练选项必须为布尔值')
         job_id = uuid.uuid4().hex
         self.command(action, name, job_id, empty_run)
-        if action in MOTION and acknowledge is not True:
+        if action in REQUIRES_ACK and acknowledge is not True:
             raise ValueError('实际动作需要现场确认')
         name = name.strip() if action in {'camera', 'grab', 'grab_preview'} else ''
         with self.lock:
@@ -157,27 +234,12 @@ class Console:
             threading.Thread(target=self._run, args=(job,), daemon=True).start()
             return copy.deepcopy(job)
 
-    def _probe(self):
-        result = subprocess.run(self.command('status', '', uuid.uuid4().hex),
-            capture_output=True, text=True, timeout=15)
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip() or f'状态查询失败，退出码 {result.returncode}')
-        for line in reversed(result.stdout.splitlines()):
-            if line.startswith('OPENCLAW_EVENT '):
-                event = json.loads(line.split(' ', 1)[1])
-                if event.get('type') == 'status':
-                    return event['status']
-        raise RuntimeError('板端未返回有效状态，请更新部署')
-
-    def preflight(self):
-        status = self._probe()
-        with self.lock:
-            self.edge_status = dict(status, received_at=time.time())
-        if not status.get('can', {}).get('up') or not status.get('arm', {}).get('ready'):
-            raise RuntimeError('机械臂未就绪：' + status.get('arm', {}).get('reason', '检查 CAN、使能和反馈'))
-        if not status.get('cameras'):
-            raise RuntimeError('相机未就绪')
-        return status
+    def milestone(self, job, name, label):
+        """Report response time once per job, measured from the operator's click."""
+        latency = job.setdefault('latency', {})
+        if name not in latency:
+            latency[name] = time.time() - job.get('started_at', time.time())
+            self.log(job, f'响应耗时：{label} {latency[name]:.2f} s')
 
     def consume(self, job, text):
         self.log(job, text.rstrip('\n'), 'error' if re.search(r'Error|failed|失败|超时|未就绪', text) else 'info')
@@ -185,6 +247,12 @@ class Console:
         if motion:
             with self.lock:
                 job['phase'] = 'move_' + motion[1]
+            if job['action'] in MOTION and not re.match(r'^move home \[0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0\]', text):
+                self.milestone(job, 'first_motion', '下发到开始运动')
+        if text.startswith('RGB-D ready'):
+            self.milestone(job, 'camera', '下发到相机出图')
+        if text.startswith('SAM3 target=') or text.startswith('SAM3 remote'):
+            self.milestone(job, 'recognized', '下发到识别完成')
         for line in text.splitlines():
             if not line.startswith('OPENCLAW_EVENT '):
                 continue
@@ -251,16 +319,15 @@ class Console:
                 self.log(job, '三维流程参考已更新。目标动作需要本次现场规划；此预览不操作硬件。')
                 job['state'] = 'completed'
                 return
-            if job['action'] in MOTION:
-                self.log(job, '正在读取实际机械臂反馈并检查执行条件')
-                self.preflight()
+            self.ensure_link()
             command = self.command(job['action'], job['name'], job['id'], job['empty_run'])
             self.log(job, '任务已发送到 smalldog')
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, bufsize=0)
             with self.lock:
                 self.process = process
-            if job['action'] not in MOTION:
+            # Killing SSH mid-motion would only hide a move that keeps running.
+            if job['action'] not in MOTION | {'home'}:
                 timer = threading.Timer(120., process.terminate)
                 timer.daemon = True
                 timer.start()
@@ -283,7 +350,10 @@ class Console:
             code = process.wait()
             if code:
                 lines = [entry['text'] for entry in job['logs'] if entry['text'] and not entry['text'].startswith('OPENCLAW_EVENT ')]
-                reason = '设备正被另一任务占用' if code == 75 else f'{lines[-1][-400:] if lines else "板端任务退出"}（代码 {code}）'
+                # The wrapper's closing line only names a script; the cause is above it.
+                causes = [line for line in lines if re.match(r'\w*(Error|Exception): ', line)]
+                last = (causes or lines or ['板端任务退出'])[-1]
+                reason = '设备正被另一任务占用' if code == 75 else f'{last[-400:]}（代码 {code}）'
                 raise RuntimeError(reason)
             if job['action'] in {'camera', 'grab', 'place'}:
                 self._sync_artifacts(job)
@@ -317,7 +387,7 @@ class Console:
         stem = 'table_observation' if job['action'] == 'place' else 'observation'
         directory = self.runs / job['id']
         directory.mkdir(parents=True, exist_ok=True)
-        command = ['rsync', '-a', '-e', 'ssh -o BatchMode=yes -o ConnectTimeout=6']
+        command = ['rsync', '-a', '-e', f'ssh -o BatchMode=yes -o ConnectTimeout=6 -o ControlMaster=no -o ControlPath={self.control_path}']
         for name in (f'{stem}.png', f'{stem}_mask.png', f'{stem}.npz', f'{stem}_raw.npz',
                      'grab.json', 'place.json', 'result.json'):
             command.append('--include=' + name)
@@ -361,7 +431,7 @@ class Console:
         with self.lock:
             current = self.active or (self.jobs[-1] if self.jobs else None)
             return copy.deepcopy(dict(host=self.host, busy=self.active is not None,
-                status=self.edge_status, current=current, visualization=self.visualization,
+                services=self.service_state(), status=self.edge_status, current=current, visualization=self.visualization,
                 storage=dict(local=self.storage, remote=self.remote_storage),
                 history=[{k:j.get(k) for k in ('id', 'action', 'name', 'state', 'started_at', 'error')}
                          for j in reversed(self.jobs[-12:])]))
@@ -435,6 +505,9 @@ def make_server(console, port=8610):
                 elif self.path == '/api/confirm':
                     console.confirm(data['job_id'], data['decision'])
                     self.send(200, {'ok':True})
+                elif self.path == '/api/services':
+                    console.start_services()
+                    self.send(202, {'ok':True})
                 elif self.path == '/api/replay':
                     console.replay_saved(data['action'])
                     self.send(200, {'ok':True})
@@ -468,6 +541,9 @@ def main():
     server = make_server(console, args.port)
     viewer = subprocess.Popen([str(HERE / '.venv/bin/python'), str(HERE / 'arm_console_view.py'),
         '--snapshot', str(console.runs / 'trajectory.json'), '--port', str(console.viewer_port)])
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)  # The viewer and link must not outlive the console.
     console.start('status')
     print(f'机械臂控制台：http://127.0.0.1:{server.server_port}', flush=True)
     try:
@@ -476,6 +552,7 @@ def main():
         pass
     finally:
         server.server_close()
+        console.close_link()
         viewer.terminate()
         try:
             viewer.wait(timeout=5)

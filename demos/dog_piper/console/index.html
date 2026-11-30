@@ -9,10 +9,11 @@
 <div class="section-title"><h2>下发流程</h2><span id="busy-tag" class="tag">空闲</span></div>
 <label class="field-label" for="object">抓取目标</label><input id="object" value="red cube" autocomplete="off" maxlength="256" spellcheck="false"><p class="hint">输入英文名称。放置使用已持物体记录，无需输入名称。</p>
 <label class="check-label operator-ack"><input id="acknowledge" type="checkbox"><span>已检查现场与支撑，允许机械臂动作</span></label>
-<div class="workflow-card"><h3>抓取流程</h3><p>观察 → 识别 → 规划 → 抓取 → 携物回零</p><button class="primary workflow-dispatch" data-action="grab" disabled>下发抓取流程</button><button class="preview-button" data-action="grab_preview">预览抓取动作</button></div>
-<div class="workflow-card"><h3>放置流程</h3><p>观察桌面 → 规划 → 确认 → 松爪 → 原路返回</p><label class="check-label secondary-check"><input id="empty-run" type="checkbox"><span>空爪放置演练</span></label><button class="primary workflow-dispatch" data-action="place" disabled>下发放置流程</button><button class="preview-button" data-action="place_preview">预览放置动作</button></div>
+<div class="workflow-card"><h3>抓取流程</h3><p>观察 → 识别 → 本机规划 → 抓取 → 携物回零</p><button class="primary workflow-dispatch" data-action="grab" disabled>下发抓取流程</button><button class="preview-button" data-action="grab_preview">预览抓取动作</button></div>
+<div class="workflow-card"><h3>放置流程</h3><p>观察桌面 → 本机规划 → 确认 → 桌面上方松爪 → 回零</p><label class="check-label secondary-check"><input id="empty-run" type="checkbox"><span>空爪放置演练</span></label><button class="primary workflow-dispatch" data-action="place" disabled>下发放置流程</button><button class="preview-button" data-action="place_preview">预览放置动作</button></div>
+<div class="workflow-card"><h3>机械臂维护</h3><p>重置 CAN 和使能不会移动机械臂，回零点会先归正 J1 再回零。三者都不会松爪。</p><div class="utility-actions"><button id="can-reset" data-action="can_reset">重置 CAN</button><button data-action="enable">使能机械臂</button><button data-action="home">回零点</button></div></div>
 <p id="execution-reason" class="execution-reason">先刷新设备状态，确认机械臂已就绪。</p>
-<div class="divider"></div><h3>相机与链路诊断</h3><div class="utility-actions"><button data-action="camera">单独拍摄并识别</button><button data-action="check">检查识别链路</button><button data-action="status">刷新设备状态</button></div><p class="hint">诊断不下发机械臂动作。</p>
+<div class="divider"></div><h3>相机与链路诊断</h3><div class="utility-actions"><button id="start-services">启动 SAM3 服务</button><button data-action="camera">单独拍摄并识别</button><button data-action="check">检查识别链路</button><button data-action="status">刷新设备状态</button></div><p class="hint">诊断不下发机械臂动作。启动服务同时启动本机规划，模型首次加载约需 10 秒。</p>
 <div class="operator-note">运动中需要停止时，使用现场实体急停。取消放置仅在等待确认时可用。</div>
 <div class="storage-status"><strong>历史数据自动清理</strong><p id="storage-local">本机用量检测中</p><p id="storage-remote">远端用量检测中</p><p id="storage-policy">优先删除最旧的已结束任务，保护当前任务与抓取记录。</p></div>
 </aside>

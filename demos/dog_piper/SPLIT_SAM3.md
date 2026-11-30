@@ -3,27 +3,27 @@
 ```mermaid
 flowchart LR
   subgraph edge[smalldog]
-    camera[D435i USB3] --> snapshot[同步 RGB-D + 本机机械臂反馈]
-    snapshot --> rgb[当前帧无损 RGB]
-    snapshot --> depth[深度/内参/标定/时间戳留在板端]
-    mask[同帧掩码 + 分数] --> geometry[三维定位 / 逆解 / 碰撞规划]
-    depth --> geometry
-    geometry --> executor[板端动作与夹持检查]
-    executor --> can[can1 / PiPER]
+    camera[D435i USB3] --> snapshot[同步 RGB-D + 机械臂反馈]
+    snapshot --> obs[observation.npz]
+    executor[板端校验 / 动作与夹持检查] --> can[can1 / PiPER]
   end
-  subgraph pc[本机 NVIDIA GPU]
-    adapter[仅监听 127.0.0.1:8603 的识别服务] --> worker[复用已加载 SAM3]
-    worker --> adapter
+  subgraph pc[本机]
+    worker[8603 SAM3 / RTX 4090]
+    planner[8604 规划服务：几何 + 逆解 + 碰撞检查，模型常驻]
   end
-  rgb -->|SSH 隧道 / 单帧 PNG| adapter
-  adapter -->|帧ID匹配 / packed mask| mask
+  snapshot -->|单帧 PNG| worker
+  worker -->|packed mask| obs
+  obs -->|单次观测| planner
+  planner -->|关节目标 JSON| executor
 ```
 
-smalldog 负责硬件闭环，网络只参与机械臂静止观察时的单次分割。没有通过 Wi-Fi 持续发送关节控制，也不传连续 RGB-D 视频。放置依旧完全在 smalldog 端用深度几何完成。
+smalldog 负责硬件闭环，网络只参与机械臂静止观察时的单次分割和单次规划。没有通过 Wi-Fi 持续发送关节控制，也不传连续 RGB-D 视频。规划服务只接收观测、只返回关节目标，本身不接触相机或 CAN；板端核对返回计划属于本次观测后才执行。两台机器的时钟不要求同步，观测年龄由板端计算后传给规划服务。
 
 本机网页 GUI：运行 `run_split_from_pc.sh gui smalldog` 后打开 <http://127.0.0.1:8610/>，可下发识别、预览和经过现场确认的实机任务，回传图像、阶段、日志与错误。启动方式和操作边界见 [本机控制台说明](LOCAL_CONSOLE.md)。
 
 ## 启动（本机）
+
+使用网页 GUI 时只需启动 GUI 并点“启动 SAM3 服务”，隧道由 GUI 的 SSH 长连接提供，见 [本机控制台说明](LOCAL_CONSOLE.md)。以下命令用于不经过 GUI 的命令行流程。
 
 前提是 `ssh smalldog` 可通过已配置的密钥登录；框架不保存密码。以下两个命令各占一个终端，保持运行：
 
@@ -32,7 +32,7 @@ smalldog 负责硬件闭环，网络只参与机械臂静止观察时的单次�
 /home/dell/Github/OpenClawPi/demos/dog_piper/run_split_from_pc.sh tunnel smalldog
 ```
 
-第一个命令在本机加载 SAM3，第二个通过 SSH 把 **smalldog 的 127.0.0.1:8603** 转发到本机同名端口。服务仅监听回环地址，不开放局域网 HTTP 端口。SSH 每 5 秒检查连接，连续 3 次无响应则退出；转发端口已占用时立即失败，不能静默连到其他服务。
+第一个命令在本机加载 SAM3 和规划服务，第二个通过 SSH 把 **smalldog 的 127.0.0.1:8603、8604** 转发到本机同名端口。服务仅监听回环地址，不开放局域网 HTTP 端口。SSH 每 5 秒检查连接，连续 3 次无响应则退出；转发端口已占用时立即失败，不能静默连到其他服务。
 
 首次部署或代码更新：
 
@@ -73,7 +73,7 @@ ssh -t smalldog '/home/sunrise/OpenClawPi/demos/dog_piper/run_split_on_smalldog.
 
 抓取开始前先检查识别服务，服务不可用时不开始观察位运动；正式采集前再次检查。网络识别失败时保持在观察位，不自动重试动作、不使用上次掩码、不回退到板端 CPU 推理。现有夹持反馈、观察位校验、抓取观测 30 秒窗口、放置确认和路径检查继续生效。相机或臂安装变化须重新确认标定；此框架没有新增整机碰撞或落稳检测。
 
-未配置 `DOG_PIPER_SAM3_URL` 时原本机流程继续使用本机 Unix worker；split wrapper 配置该环境变量选择远端 SAM3。`DOG_PIPER_PLANNER_PYTHON` 让板端规划子进程使用根 `.venv`，不再依赖本机的 demo venv 路径。
+未配置 `DOG_PIPER_SAM3_URL` 时原本机流程继续使用本机 Unix worker；split wrapper 配置该环境变量选择远端 SAM3。规划同理：split wrapper 设置 `DOG_PIPER_PLAN_URL`（默认 `http://127.0.0.1:8604`），未设置时才在本地子进程规划，此时 `DOG_PIPER_PLANNER_PYTHON` 选择解释器。配置了 URL 而规划服务不可达时，在动作前报错，不静默回退到板端。
 
 ## 效率和故障边界
 

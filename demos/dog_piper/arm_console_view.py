@@ -121,7 +121,9 @@ def main():
                         extent = np.array(geometry['object_extent_base_m'])
                         initial_object = np.eye(4)
                         if data['action'] == 'grab':
-                            initial_object[:3,3] = np.array(geometry['object_top_base_m']) - [0,0,extent[2]/2]
+                            initial_object[:3,3] = (geometry['object_center_base_m'] if 'object_center_base_m' in geometry
+                                else np.array(geometry['object_top_base_m']) - [0,0,extent[2]/2])
+                            initial_object[:3,:3] = geometry.get('object_rotation_base', np.eye(3))
                             anchor = next(f for f in data['keyframes'] if f['phase']=='grasp')
                         else:
                             initial_object[:3,3] = geometry['release_object_center_base_m']
